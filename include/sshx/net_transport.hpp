@@ -31,6 +31,9 @@ public:
     Transport& transport() noexcept;
     /// Writes the output of the transport. Call it after a send or a disconnect that is not inside the handler.
     void flush();
+    /// Gives the events that wait to the handler, then writes the output. Call it after a decision that is not
+    /// inside the handler: acceptHostKey after a question to the user, for example. Do not call it inside the handler.
+    void resume();
 
     struct State;
 

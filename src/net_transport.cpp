@@ -126,4 +126,11 @@ Transport& NetTransport::transport() noexcept { return state_->transport; }
 
 void NetTransport::flush() { state_->flush(); }
 
+void NetTransport::resume()
+{
+    const std::shared_ptr<State> state = state_;  // the handler can destroy this object
+    state->drain();
+    state->flush();
+}
+
 }  // namespace sshx
