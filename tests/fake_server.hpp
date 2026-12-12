@@ -6,6 +6,7 @@
 // break one rule at a time.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <optional>
