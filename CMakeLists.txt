@@ -1,0 +1,55 @@
+# Copyright (c) 2026 Philipp Orlov
+# SPDX-License-Identifier: Apache-2.0
+
+# libsshx: the SSH protocol of a client, with no I/O of its own. The cryptography is libcrypt of libcore.
+cmake_minimum_required(VERSION 3.16...3.28)
+project(libsshx VERSION 0.1.0 LANGUAGES CXX)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+endif()
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(SSHX_BUILD_TESTS "Build the tests of libsshx" ON)
+option(SSHX_BUILD_FUZZ "Build the fuzz targets (fuzz/): libFuzzer executables, so the compiler must be Clang" OFF)
+set(SSHX_SANITIZE "" CACHE STRING "Sanitizers to build with (the value of -fsanitize=), empty for none")
+if(SSHX_SANITIZE)
+    add_compile_options(-fsanitize=${SSHX_SANITIZE} -fno-omit-frame-pointer -g)
+    add_link_options(-fsanitize=${SSHX_SANITIZE})
+    if(SSHX_SANITIZE MATCHES "undefined")
+        add_compile_options(-fno-sanitize-recover=undefined)
+    endif()
+endif()
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND SSHX_BUILD_TESTS)
+    include(CTest)
+endif()
+
+# libcore: the git submodule in deps/ by default; ignored when the including project already provides the targets.
+set(SSHX_LIBCORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/libcore" CACHE PATH "Source directory of libcore")
+if(NOT TARGET core::crypt)
+    if(NOT EXISTS "${SSHX_LIBCORE_DIR}/CMakeLists.txt")
+        message(FATAL_ERROR "${SSHX_LIBCORE_DIR} is empty. Run: git submodule update --init")
+    endif()
+    set(CORE_BUILD_TESTS OFF CACHE BOOL "")
+    add_subdirectory("${SSHX_LIBCORE_DIR}" libcore EXCLUDE_FROM_ALL)
+endif()
+
+add_library(sshx STATIC src/transport.cpp)
+add_library(sshx::sshx ALIAS sshx)
+target_include_directories(sshx PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_compile_features(sshx PUBLIC cxx_std_17)
+target_link_libraries(sshx PUBLIC core::crypt core::hash)
+core_target_defaults(sshx)
+
+if(SSHX_BUILD_TESTS)
+    foreach(name wire transport)
+        add_executable(sshx_test_${name} tests/test_${name}.cpp)
+        target_link_libraries(sshx_test_${name} PRIVATE sshx::sshx)
+        target_include_directories(sshx_test_${name} PRIVATE "${SSHX_LIBCORE_DIR}/libbase/tests")
+        core_target_defaults(sshx_test_${name})
+        add_test(NAME sshx_${name} COMMAND sshx_test_${name})
+    endforeach()
+endif()

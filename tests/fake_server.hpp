@@ -1,0 +1,384 @@
+// Copyright (c) 2026 Philipp Orlov
+// SPDX-License-Identifier: Apache-2.0
+
+// A small SSH server for the tests and the fuzzers: the version line, KEXINIT, curve25519-sha256 with an Ed25519 host
+// key, NEWKEYS and chacha20-poly1305@openssh.com packets. It has no socket: the test moves the bytes. Options make it
+// break one rule at a time.
+#pragma once
+
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "crypt/chacha.hpp"
+#include "crypt/ed25519.hpp"
+#include "crypt/random.hpp"
+#include "crypt/x25519.hpp"
+#include "hash/digests.hpp"
+#include "sshx/transport.hpp"
+#include "sshx/wire.hpp"
+
+namespace sshx_test {
+
+using ByteVector = std::vector<std::uint8_t>;
+
+struct ServerOptions
+{
+    std::string banner;  ///< lines before the version line
+    std::string version = "SSH-2.0-FakeServer_1.0";
+    std::string kexNames = "curve25519-sha256,kex-strict-s-v00@openssh.com";
+    std::string hostKeyNames = "ssh-ed25519";
+    std::string cipherNames = "aes128-ctr,chacha20-poly1305@openssh.com";
+    std::string compressionNames = "none,zlib@openssh.com";
+    bool extInfo = true;               ///< send EXT_INFO with server-sig-algs after the first NEWKEYS
+    bool ignoreBeforeKexInit = false;  ///< send SSH_MSG_IGNORE before the first KEXINIT
+    bool ignoreDuringKex = false;      ///< send SSH_MSG_IGNORE between KEXINIT and KEX_ECDH_REPLY
+    bool badSignature = false;         ///< change one bit of the host key signature
+    bool lowOrderPoint = false;        ///< send the all-zero point as the public value of the server
+    bool secondKexInit = false;        ///< send KEXINIT again in place of KEX_ECDH_REPLY
+    bool otherHostKeyOnRekey = false;  ///< sign the second key exchange with another host key
+    void (*random)(void*, std::size_t) = crypto::randomBytes;
+};
+
+class FakeServer
+{
+public:
+    explicit FakeServer(const ServerOptions& options = {}) : options_(options)
+    {
+        std::uint8_t seed[32];
+        std::memset(seed, 0x42, sizeof seed);
+        hostKey_.emplace(seed);
+        const std::string hello = options_.banner + options_.version + "\r\n";
+        out.insert(out.end(), hello.begin(), hello.end());
+        if (options_.ignoreBeforeKexInit)
+            send({sshx::kMsgIgnore, 0, 0, 0, 0});
+        sendKexInit();
+    }
+
+    ByteVector out;                    ///< the bytes for the client; the test takes them and clears
+    std::vector<ByteVector> received;  ///< the payloads of the client that are not of the key exchange
+    ByteVector sessionId;
+    std::string clientVersion, clientKexNames;
+    unsigned keyExchanges = 0;
+    bool failed = false;  ///< the bytes of the client were not a good packet
+
+    /// The public key blob of the host key.
+    ByteVector hostKeyBlob() const
+    {
+        std::uint8_t buffer[64];
+        sshx::Writer writer(buffer, sizeof buffer);
+        writer.string("ssh-ed25519");
+        writer.string(hostKey_->publicKey(), 32);
+        return ByteVector(buffer, buffer + writer.size());
+    }
+
+    void receive(const std::uint8_t* data, std::size_t size)
+    {
+        in_.insert(in_.end(), data, data + size);
+        if (clientVersion.empty()) {
+            const auto newline = std::find(in_.begin(), in_.end(), std::uint8_t('\n'));
+            if (newline == in_.end())
+                return;
+            clientVersion.assign(in_.begin(), newline);
+            if (!clientVersion.empty() && clientVersion.back() == '\r')
+                clientVersion.pop_back();
+            in_.erase(in_.begin(), newline + 1);
+        }
+        ByteVector payload;
+        while (!failed && readPacket(payload))
+            handle(payload);
+    }
+
+    /// Sends one packet with `payload`, with the keys of this moment.
+    void send(const ByteVector& payload)
+    {
+        const bool encrypted = sendCipher_.has_value();
+        std::size_t padding = 8 - ((encrypted ? 1 : 5) + payload.size()) % 8;
+        if (padding < 4)
+            padding += 8;
+        const std::size_t packetLength = 1 + payload.size() + padding;
+        ByteVector packet(4 + packetLength + (encrypted ? 16 : 0));
+        packet[0] = std::uint8_t(packetLength >> 24);
+        packet[1] = std::uint8_t(packetLength >> 16);
+        packet[2] = std::uint8_t(packetLength >> 8);
+        packet[3] = std::uint8_t(packetLength);
+        packet[4] = std::uint8_t(padding);
+        std::copy(payload.begin(), payload.end(), packet.begin() + 5);
+        if (encrypted)
+            sendCipher_->seal(packet.data(), packet.data(), 4 + packetLength, sendSequence_);
+        ++sendSequence_;
+        lastPacketAt = out.size();
+        out.insert(out.end(), packet.begin(), packet.end());
+    }
+    std::size_t lastPacketAt = 0;  ///< where the last packet starts in `out`
+
+    /// Starts a key exchange from the server.
+    void rekey() { sendKexInit(); }
+
+private:
+    bool strict() const { return strict_; }
+
+    void sendKexInit()
+    {
+        std::uint8_t buffer[1024];
+        sshx::Writer writer(buffer, sizeof buffer);
+        writer.byte(sshx::kMsgKexInit);
+        std::uint8_t cookie[16];
+        options_.random(cookie, sizeof cookie);
+        writer.raw(cookie, sizeof cookie);
+        writer.string(options_.kexNames);
+        writer.string(options_.hostKeyNames);
+        writer.string(options_.cipherNames);
+        writer.string(options_.cipherNames);
+        writer.string("hmac-sha2-256");
+        writer.string("hmac-sha2-256");
+        writer.string(options_.compressionNames);
+        writer.string(options_.compressionNames);
+        writer.string("");
+        writer.string("");
+        writer.boolean(false);
+        writer.u32(0);
+        kexInit_.assign(buffer, buffer + writer.size());
+        kexInitSent_ = true;
+        send(kexInit_);
+    }
+
+    bool readPacket(ByteVector& payload)
+    {
+        if (in_.size() < 4)
+            return false;
+        const bool encrypted = receiveCipher_.has_value();
+        std::uint8_t length[4];
+        if (encrypted)
+            receiveCipher_->cryptLength(length, in_.data(), receiveSequence_);
+        else
+            std::memcpy(length, in_.data(), 4);
+        const std::size_t packetLength = (std::size_t(length[0]) << 24) | (std::size_t(length[1]) << 16) | (std::size_t(length[2]) << 8) | length[3];
+        if (packetLength > sshx::kMaxPacket || packetLength < 8) {
+            failed = true;
+            return false;
+        }
+        const std::size_t total = 4 + packetLength + (encrypted ? 16 : 0);
+        if (in_.size() < total)
+            return false;
+        if (encrypted && !receiveCipher_->open(in_.data(), in_.data(), 4 + packetLength, receiveSequence_)) {
+            failed = true;
+            return false;
+        }
+        ++receiveSequence_;
+        const std::size_t padding = in_[4];
+        if (padding + 1 >= packetLength) {
+            failed = true;
+            return false;
+        }
+        payload.assign(in_.begin() + 5, in_.begin() + 4 + std::ptrdiff_t(packetLength - padding));
+        in_.erase(in_.begin(), in_.begin() + std::ptrdiff_t(total));
+        return true;
+    }
+
+    static void hashString(hash::Sha256& digest, const void* data, std::size_t size)
+    {
+        const std::uint8_t length[4] = {std::uint8_t(size >> 24), std::uint8_t(size >> 16), std::uint8_t(size >> 8), std::uint8_t(size)};
+        digest.update(length, 4);
+        digest.update(data, size);
+    }
+
+    void deriveKey(std::uint8_t* out64, char letter, const ByteVector& k, const std::uint8_t* h)
+    {
+        hash::Sha256 first, second;
+        first.update(k.data(), k.size());
+        first.update(h, 32);
+        first.update(&letter, 1);
+        first.update(sessionId.data(), sessionId.size());
+        first.finish(out64);
+        second.update(k.data(), k.size());
+        second.update(h, 32);
+        second.update(out64, 32);
+        second.finish(out64 + 32);
+    }
+
+    void handle(const ByteVector& payload)
+    {
+        switch (payload[0]) {
+            case sshx::kMsgKexInit: {
+                clientKexInit_ = payload;
+                sshx::Reader reader(payload.data() + 17, payload.size() - 17);
+                clientKexNames = std::string(reader.string().text());
+                if (keyExchanges == 0)  // only the first KEXINIT of each side decides strict KEX
+                    strict_ = sshx::nameListHas(clientKexNames, "kex-strict-c-v00@openssh.com") &&
+                              sshx::nameListHas(options_.kexNames, "kex-strict-s-v00@openssh.com");
+                if (!kexInitSent_)
+                    sendKexInit();  // the client started this key exchange
+                if (options_.ignoreDuringKex)
+                    send({sshx::kMsgIgnore, 0, 0, 0, 0});
+                break;
+            }
+            case sshx::kMsgKexEcdhInit: {
+                if (options_.secondKexInit) {
+                    sendKexInit();
+                    break;
+                }
+                sshx::Reader reader(payload.data() + 1, payload.size() - 1);
+                const sshx::Bytes clientPublic = reader.string();
+                if (!reader.done() || clientPublic.size != 32) {
+                    failed = true;
+                    break;
+                }
+                std::uint8_t ephemeral[32], serverPublic[32], shared[32], h[32], signature[64];
+                options_.random(ephemeral, sizeof ephemeral);
+                crypto::x25519Public(serverPublic, ephemeral);
+                crypto::x25519(shared, ephemeral, clientPublic.data);
+                if (options_.lowOrderPoint)
+                    std::memset(serverPublic, 0, sizeof serverPublic);
+                std::uint8_t mpint[40];
+                sshx::Writer k(mpint, sizeof mpint);
+                k.mpint(shared, 32);
+                const ByteVector kBytes(mpint, mpint + k.size());
+
+                if (keyExchanges > 0 && options_.otherHostKeyOnRekey) {
+                    std::uint8_t seed[32];
+                    std::memset(seed, 0x43, sizeof seed);
+                    hostKey_.emplace(seed);
+                }
+                const ByteVector blob = hostKeyBlob();
+                hash::Sha256 digest;
+                hashString(digest, clientVersion.data(), clientVersion.size());
+                hashString(digest, options_.version.data(), options_.version.size());
+                hashString(digest, clientKexInit_.data(), clientKexInit_.size());
+                hashString(digest, kexInit_.data(), kexInit_.size());
+                hashString(digest, blob.data(), blob.size());
+                hashString(digest, clientPublic.data, 32);
+                hashString(digest, serverPublic, 32);
+                digest.update(kBytes.data(), kBytes.size());
+                digest.finish(h);
+                hostKey_->sign(signature, h, 32);
+                if (options_.badSignature)
+                    signature[10] ^= 4;
+                if (sessionId.empty())
+                    sessionId.assign(h, h + 32);
+
+                std::uint8_t buffer[512], signatureBlob[128];
+                sshx::Writer sig(signatureBlob, sizeof signatureBlob);
+                sig.string("ssh-ed25519");
+                sig.string(signature, 64);
+                sshx::Writer writer(buffer, sizeof buffer);
+                writer.byte(sshx::kMsgKexEcdhReply);
+                writer.string(blob.data(), blob.size());
+                writer.string(serverPublic, 32);
+                writer.string(sig.data(), sig.size());
+                send(ByteVector(buffer, buffer + writer.size()));
+
+                std::uint8_t sendKey[64];
+                deriveKey(sendKey, 'D', kBytes, h);
+                deriveKey(receiveKey_, 'C', kBytes, h);
+                send({sshx::kMsgNewKeys});
+                sendCipher_.emplace(sendKey);
+                if (strict())
+                    sendSequence_ = 0;
+                if (keyExchanges == 0 && options_.extInfo) {
+                    sshx::Writer info(buffer, sizeof buffer);
+                    info.byte(sshx::kMsgExtInfo);
+                    info.u32(1);
+                    info.string("server-sig-algs");
+                    info.string("ssh-ed25519,rsa-sha2-256,rsa-sha2-512");
+                    send(ByteVector(buffer, buffer + info.size()));
+                }
+                break;
+            }
+            case sshx::kMsgNewKeys:
+                receiveCipher_.emplace(receiveKey_);
+                if (strict())
+                    receiveSequence_ = 0;
+                ++keyExchanges;
+                kexInitSent_ = false;
+                break;
+            default: received.push_back(payload); break;
+        }
+    }
+
+    ServerOptions options_;
+    std::optional<crypto::Ed25519Key> hostKey_;
+    std::optional<crypto::SshChaChaPoly> sendCipher_, receiveCipher_;
+    std::uint32_t sendSequence_ = 0, receiveSequence_ = 0;
+    ByteVector in_, kexInit_, clientKexInit_;
+    std::uint8_t receiveKey_[64];
+    bool kexInitSent_ = false, strict_ = false;
+};
+
+/// A client transport and a fake server, and the bytes between them.
+struct Link
+{
+    struct Seen
+    {
+        sshx::Event::Type type;
+        ByteVector data;
+        std::string text;
+        std::uint32_t code;
+    };
+
+    explicit Link(const ServerOptions& options = {}, const sshx::TransportConfig& config = {}) : client(config), server(options) {}
+
+    sshx::Transport client;
+    FakeServer server;
+    std::vector<Seen> events;
+    bool acceptHostKey = true;
+    std::size_t chunk = std::size_t(-1);  ///< the most bytes that the client gets in one receive call
+
+    void drain()
+    {
+        for (;;) {
+            const sshx::Event event = client.next();
+            if (event.type == sshx::Event::Type::None)
+                return;
+            events.push_back({event.type, ByteVector(event.data.data, event.data.data + event.data.size), std::string(event.text), event.code});
+            if (event.type == sshx::Event::Type::HostKey && acceptHostKey)
+                client.acceptHostKey();
+        }
+    }
+
+    /// Moves bytes in the two directions until no side has more.
+    void pump()
+    {
+        for (int round = 0; round < 10000; ++round) {
+            bool moved = false;
+            const sshx::Bytes toServer = client.output();
+            if (toServer.size) {
+                server.receive(toServer.data, toServer.size);
+                client.consumeOutput(toServer.size);
+                moved = true;
+            }
+            if (!server.out.empty()) {
+                const ByteVector toClient = std::move(server.out);
+                server.out.clear();
+                for (std::size_t at = 0; at < toClient.size();) {
+                    const std::size_t count = std::min(chunk, toClient.size() - at);
+                    at += client.receive(toClient.data() + at, count);
+                    drain();
+                }
+                moved = true;
+            }
+            drain();
+            if (!moved)
+                return;
+        }
+    }
+
+    bool saw(sshx::Event::Type type) const
+    {
+        for (const Seen& seen : events)
+            if (seen.type == type)
+                return true;
+        return false;
+    }
+    const Seen* last(sshx::Event::Type type) const
+    {
+        for (std::size_t i = events.size(); i-- > 0;)
+            if (events[i].type == type)
+                return &events[i];
+        return nullptr;
+    }
+};
+
+}  // namespace sshx_test
