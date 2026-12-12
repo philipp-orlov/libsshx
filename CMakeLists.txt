@@ -54,7 +54,7 @@ add_library(sshx::net ALIAS sshx_net)
 target_link_libraries(sshx_net PUBLIC sshx::sshx core::net)
 core_target_defaults(sshx_net)
 
-foreach(tool probe login)
+foreach(tool probe login exec)
     add_executable(sshx_${tool} tools/sshx_${tool}.cpp)
     target_link_libraries(sshx_${tool} PRIVATE sshx::net core::base)
     core_target_defaults(sshx_${tool})
