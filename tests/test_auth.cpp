@@ -10,6 +10,7 @@
 #include "crypt/ed25519.hpp"
 #include "fake_server.hpp"
 #include "mini_test.hpp"
+#include "payload.hpp"
 #include "sshx/agent.hpp"
 #include "sshx/auth.hpp"
 #include "test_keys.hpp"
@@ -18,32 +19,10 @@ using sshx::Auth;
 using sshx::AuthEvent;
 using sshx::Bytes;
 using sshx_test::ByteVector;
+using sshx_test::Payload;
 using Type = sshx::AuthEvent::Type;
 
 namespace {
-
-/// Makes a payload from fields: a number is a byte, a string is an SSH string.
-struct Payload
-{
-    ByteVector bytes;
-    Payload& byte(std::uint8_t value)
-    {
-        bytes.push_back(value);
-        return *this;
-    }
-    Payload& u32(std::uint32_t value)
-    {
-        for (int shift = 24; shift >= 0; shift -= 8)
-            bytes.push_back(std::uint8_t(value >> shift));
-        return *this;
-    }
-    Payload& string(std::string_view text)
-    {
-        u32(std::uint32_t(text.size()));
-        bytes.insert(bytes.end(), text.begin(), text.end());
-        return *this;
-    }
-};
 
 struct Seen
 {
