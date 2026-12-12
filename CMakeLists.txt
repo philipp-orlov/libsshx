@@ -44,6 +44,16 @@ target_compile_features(sshx PUBLIC cxx_std_17)
 target_link_libraries(sshx PUBLIC core::crypt core::hash)
 core_target_defaults(sshx)
 
+# The connector on libnet, and the tool that checks the transport with a real server.
+add_library(sshx_net STATIC src/net_transport.cpp)
+add_library(sshx::net ALIAS sshx_net)
+target_link_libraries(sshx_net PUBLIC sshx::sshx core::net)
+core_target_defaults(sshx_net)
+
+add_executable(sshx_probe tools/sshx_probe.cpp)
+target_link_libraries(sshx_probe PRIVATE sshx::net core::base)
+core_target_defaults(sshx_probe)
+
 if(SSHX_BUILD_TESTS)
     foreach(name wire transport)
         add_executable(sshx_test_${name} tests/test_${name}.cpp)
