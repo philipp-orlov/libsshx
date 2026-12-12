@@ -48,21 +48,23 @@ target_compile_features(sshx PUBLIC cxx_std_17)
 target_link_libraries(sshx PUBLIC core::crypt core::hash PRIVATE core::base core::pass)
 core_target_defaults(sshx)
 
-# The connector on libnet, and the tool that checks the transport with a real server.
-add_library(sshx_net STATIC src/net_transport.cpp)
+# The connectors on libnet, and the tools that check the transport and the authentication with a real server.
+add_library(sshx_net STATIC src/net_agent.cpp src/net_transport.cpp)
 add_library(sshx::net ALIAS sshx_net)
 target_link_libraries(sshx_net PUBLIC sshx::sshx core::net)
 core_target_defaults(sshx_net)
 
-add_executable(sshx_probe tools/sshx_probe.cpp)
-target_link_libraries(sshx_probe PRIVATE sshx::net core::base)
-core_target_defaults(sshx_probe)
+foreach(tool probe login)
+    add_executable(sshx_${tool} tools/sshx_${tool}.cpp)
+    target_link_libraries(sshx_${tool} PRIVATE sshx::net core::base)
+    core_target_defaults(sshx_${tool})
+endforeach()
 
 # Fuzz targets (fuzz/). Run one: fuzz_packet -max_total_time=3600 <corpus directory>
 if(SSHX_BUILD_FUZZ)
-    foreach(target packet kex)
+    foreach(target packet kex keyfile)
         add_executable(fuzz_${target} fuzz/fuzz_${target}.cpp)
-        target_link_libraries(fuzz_${target} PRIVATE sshx::sshx)
+        target_link_libraries(fuzz_${target} PRIVATE sshx::sshx core::base)
         target_link_options(fuzz_${target} PRIVATE -fsanitize=fuzzer)
         core_target_defaults(fuzz_${target})
     endforeach()
