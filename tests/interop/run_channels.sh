@@ -41,4 +41,9 @@ for server in "OpenSSH $port" "Dropbear $((port + 1))"; do
   check "$name 50 MB to the server" 0 "$(pattern 50000000 | sha)" --send 50000000 'sha256sum | cut -c1-64'
   check "$name 20 MB to the server and back" 0 "bytes 20000000 sha256 $(pattern 20000000 | sha)" --send 20000000 --count 'cat'
 done
+# The same data with AES-GCM: only OpenSSH has it, and only a processor with AES instructions.
+export SSHX_CIPHER=aes256-gcm@openssh.com
+p=$port
+check "OpenSSH 100 MB from the server, AES-GCM" 0 "bytes 100000000 sha256 $(head -c 100000000 /dev/zero | sha)" --count 'head -c 100000000 /dev/zero'
+check "OpenSSH 20 MB to the server and back, AES-GCM" 0 "bytes 20000000 sha256 $(pattern 20000000 | sha)" --send 20000000 --count 'cat'
 exit $failed

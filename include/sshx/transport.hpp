@@ -20,6 +20,7 @@
 #include <optional>
 #include <string_view>
 
+#include "crypt/aes.hpp"
 #include "crypt/chacha.hpp"
 #include "hash/digests.hpp"
 #include "sshx/wire.hpp"
@@ -82,6 +83,13 @@ struct TransportConfig
 {
     /// The source of random bytes. Null: crypto::randomBytes. A test gives its own to repeat a run.
     void (*random)(void* out, std::size_t size) = nullptr;
+    /// The host key algorithms to offer, the preferred one first, with commas between them. Empty: each algorithm
+    /// of the library. The owner gives the algorithms of the keys that it knows for the host. The transport drops a
+    /// name that the library does not have.
+    std::string_view hostKeyAlgorithms;
+    /// The ciphers to offer, the preferred one first. Empty: chacha20-poly1305@openssh.com, then the AES-GCM
+    /// ciphers when the processor has the AES instructions.
+    std::string_view ciphers;
 };
 
 class Transport
@@ -126,6 +134,7 @@ public:
     std::string_view serverVersion() const noexcept { return {serverVersion_, serverVersionSize_}; }
     std::string_view kexAlgorithm() const noexcept { return kexName_; }
     std::string_view hostKeyAlgorithm() const noexcept { return hostKeyName_; }
+    /// The cipher from the client to the server. The other direction has the same cipher with each known server.
     std::string_view cipherAlgorithm() const noexcept { return cipherName_; }
     bool strictKex() const noexcept { return strict_; }
     /// The "server-sig-algs" extension of the server (RFC 8308). Empty when the server sent none.
@@ -152,6 +161,18 @@ private:
         Ok,
         Bad,
     };
+    /// The cipher of one direction. Each cipher has a tag of 16 bytes.
+    struct PacketCipher
+    {
+        std::optional<crypto::SshChaChaPoly> chacha;
+        std::optional<crypto::AesGcm> gcm;
+        std::uint8_t nonce[12];  ///< AES-GCM: 4 fixed bytes, then the counter of the packets
+        bool active() const noexcept { return chacha.has_value() || gcm.has_value(); }
+        /// A packet is a multiple of this many bytes.
+        std::size_t block() const noexcept { return gcm ? 16 : 8; }
+        void set(std::string_view name, const std::uint8_t* key, const std::uint8_t* iv) noexcept;
+        void nextNonce() noexcept;
+    };
 
     Event fail(Disconnect reason, std::string_view text) noexcept;
     bool readVersion(Event& event) noexcept;
@@ -164,6 +185,7 @@ private:
     void sendKexInit() noexcept;
     void finishKex() noexcept;
     void deriveKey(std::uint8_t* out, char letter) noexcept;
+    std::string_view offeredHostKeys() const noexcept;
     bool writePacket(Bytes head, Bytes body) noexcept;
     void writeDisconnect(Disconnect reason, std::string_view text) noexcept;
     void random(void* out, std::size_t size) noexcept;
@@ -173,7 +195,7 @@ private:
     std::size_t inBegin_ = 0, inEnd_ = 0, outBegin_ = 0, outEnd_ = 0, bannerBytes_ = 0;
 
     // packets
-    std::optional<crypto::SshChaChaPoly> sendCipher_, receiveCipher_;
+    PacketCipher sendCipher_, receiveCipher_;
     std::uint32_t sendSequence_ = 0, receiveSequence_ = 0, lastSequence_ = 0;
     std::uint32_t packetLength_ = 0;
     bool lengthKnown_ = false;
@@ -185,7 +207,9 @@ private:
     bool outputOverflow_ = false;
     Kex kex_ = Kex::None;
     unsigned keyExchanges_ = 0;
-    std::string_view kexName_, hostKeyName_, cipherName_;
+    std::string_view kexName_, hostKeyName_, cipherName_, cipherInName_;
+    char hostKeyNames_[128], cipherNames_[128];  ///< what the first KEXINIT offers
+    std::size_t hostKeyNamesSize_ = 0, cipherNamesSize_ = 0;
 
     // key exchange
     hash::Sha256 exchange_;
@@ -195,7 +219,7 @@ private:
     std::uint8_t exchangeHash_[32], sharedMpint_[37];
     std::size_t sharedMpintSize_ = 0;
     std::uint8_t sessionId_[32], hostKeyDigest_[32];
-    std::uint8_t newSendKey_[64], newReceiveKey_[64];
+    std::uint8_t newSendKey_[64], newReceiveKey_[64], newSendIv_[12], newReceiveIv_[12];
 
     char serverVersion_[256];
     std::size_t serverVersionSize_ = 0;

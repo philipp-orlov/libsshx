@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // A small SSH server for the tests and the fuzzers: the version line, KEXINIT, curve25519-sha256 with an Ed25519 host
-// key, NEWKEYS and chacha20-poly1305@openssh.com packets. It has no socket: the test moves the bytes. Options make it
+// key, NEWKEYS, and packets with chacha20-poly1305@openssh.com or AES-GCM (the first cipher of the client that
+// ServerOptions::cipherNames has). It has no socket: the test moves the bytes. Options make it
 // break one rule at a time.
 #pragma once
 
@@ -13,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "crypt/aes.hpp"
 #include "crypt/chacha.hpp"
 #include "crypt/ed25519.hpp"
 #include "crypt/random.hpp"
@@ -31,7 +33,7 @@ struct ServerOptions
     std::string version = "SSH-2.0-FakeServer_1.0";
     std::string kexNames = "curve25519-sha256,kex-strict-s-v00@openssh.com";
     std::string hostKeyNames = "ssh-ed25519";
-    std::string cipherNames = "aes128-ctr,chacha20-poly1305@openssh.com";
+    std::string cipherNames = "aes128-ctr,chacha20-poly1305@openssh.com,aes128-gcm@openssh.com,aes256-gcm@openssh.com";
     std::string compressionNames = "none,zlib@openssh.com";
     bool extInfo = true;               ///< send EXT_INFO with server-sig-algs after the first NEWKEYS
     bool ignoreBeforeKexInit = false;  ///< send SSH_MSG_IGNORE before the first KEXINIT
@@ -61,7 +63,7 @@ public:
     ByteVector out;                    ///< the bytes for the client; the test takes them and clears
     std::vector<ByteVector> received;  ///< the payloads of the client that are not of the key exchange
     ByteVector sessionId;
-    std::string clientVersion, clientKexNames;
+    std::string clientVersion, clientKexNames, clientHostKeyNames;  ///< the names are of the last KEXINIT
     unsigned keyExchanges = 0;
     bool failed = false;  ///< the bytes of the client were not a good packet
 
@@ -95,10 +97,11 @@ public:
     /// Sends one packet with `payload`, with the keys of this moment.
     void send(const ByteVector& payload)
     {
-        const bool encrypted = sendCipher_.has_value();
-        std::size_t padding = 8 - ((encrypted ? 1 : 5) + payload.size()) % 8;
+        const bool encrypted = sendCipher_.active();
+        const std::size_t block = sendCipher_.gcm ? 16 : 8;
+        std::size_t padding = block - ((encrypted ? 1 : 5) + payload.size()) % block;
         if (padding < 4)
-            padding += 8;
+            padding += block;
         const std::size_t packetLength = 1 + payload.size() + padding;
         ByteVector packet(4 + packetLength + (encrypted ? 16 : 0));
         packet[0] = std::uint8_t(packetLength >> 24);
@@ -107,8 +110,13 @@ public:
         packet[3] = std::uint8_t(packetLength);
         packet[4] = std::uint8_t(padding);
         std::copy(payload.begin(), payload.end(), packet.begin() + 5);
-        if (encrypted)
-            sendCipher_->seal(packet.data(), packet.data(), 4 + packetLength, sendSequence_);
+        if (sendCipher_.chacha) {
+            sendCipher_.chacha->seal(packet.data(), packet.data(), 4 + packetLength, sendSequence_);
+        } else if (sendCipher_.gcm) {
+            sendCipher_.gcm->seal(packet.data() + 4, packet.data() + 4 + packetLength, sendCipher_.nonce, packet.data(), 4,
+                                  packet.data() + 4, packetLength);
+            sendCipher_.nextNonce();
+        }
         ++sendSequence_;
         lastPacketAt = out.size();
         out.insert(out.end(), packet.begin(), packet.end());
@@ -119,6 +127,29 @@ public:
     void rekey() { sendKexInit(); }
 
 private:
+    struct Cipher
+    {
+        std::optional<crypto::SshChaChaPoly> chacha;
+        std::optional<crypto::AesGcm> gcm;
+        std::uint8_t nonce[12];
+        bool active() const { return chacha.has_value() || gcm.has_value(); }
+        void set(const std::string& name, const std::uint8_t* key, const std::uint8_t* iv)
+        {
+            chacha.reset();
+            gcm.reset();
+            if (name == "chacha20-poly1305@openssh.com")
+                chacha.emplace(key);
+            else
+                gcm.emplace(key, name.compare(0, 6, "aes256") == 0 ? 32 : 16);
+            std::memcpy(nonce, iv, sizeof nonce);
+        }
+        void nextNonce()
+        {
+            for (int i = 11; i >= 4 && ++nonce[i] == 0; --i) {
+            }
+        }
+    };
+
     bool strict() const { return strict_; }
 
     void sendKexInit()
@@ -150,10 +181,10 @@ private:
     {
         if (in_.size() < 4)
             return false;
-        const bool encrypted = receiveCipher_.has_value();
+        const bool encrypted = receiveCipher_.active();
         std::uint8_t length[4];
-        if (encrypted)
-            receiveCipher_->cryptLength(length, in_.data(), receiveSequence_);
+        if (receiveCipher_.chacha)
+            receiveCipher_.chacha->cryptLength(length, in_.data(), receiveSequence_);
         else
             std::memcpy(length, in_.data(), 4);
         const std::size_t packetLength = (std::size_t(length[0]) << 24) | (std::size_t(length[1]) << 16) | (std::size_t(length[2]) << 8) | length[3];
@@ -164,7 +195,16 @@ private:
         const std::size_t total = 4 + packetLength + (encrypted ? 16 : 0);
         if (in_.size() < total)
             return false;
-        if (encrypted && !receiveCipher_->open(in_.data(), in_.data(), 4 + packetLength, receiveSequence_)) {
+        bool opened = true;
+        if (receiveCipher_.chacha) {
+            opened = receiveCipher_.chacha->open(in_.data(), in_.data(), 4 + packetLength, receiveSequence_);
+        } else if (receiveCipher_.gcm) {
+            opened = packetLength % 16 == 0 &&
+                     receiveCipher_.gcm->open(in_.data() + 4, receiveCipher_.nonce, in_.data(), 4, in_.data() + 4, packetLength,
+                                              in_.data() + 4 + packetLength);
+            receiveCipher_.nextNonce();
+        }
+        if (!opened) {
             failed = true;
             return false;
         }
@@ -207,6 +247,9 @@ private:
                 clientKexInit_ = payload;
                 sshx::Reader reader(payload.data() + 17, payload.size() - 17);
                 clientKexNames = std::string(reader.string().text());
+                clientHostKeyNames = std::string(reader.string().text());
+                cipherIn_ = std::string(sshx::chooseName(reader.string().text(), options_.cipherNames));
+                cipherOut_ = std::string(sshx::chooseName(reader.string().text(), options_.cipherNames));
                 if (keyExchanges == 0)  // only the first KEXINIT of each side decides strict KEX
                     strict_ = sshx::nameListHas(clientKexNames, "kex-strict-c-v00@openssh.com") &&
                               sshx::nameListHas(options_.kexNames, "kex-strict-s-v00@openssh.com");
@@ -271,11 +314,13 @@ private:
                 writer.string(sig.data(), sig.size());
                 send(ByteVector(buffer, buffer + writer.size()));
 
-                std::uint8_t sendKey[64];
+                std::uint8_t sendKey[64], sendIv[64];
                 deriveKey(sendKey, 'D', kBytes, h);
+                deriveKey(sendIv, 'B', kBytes, h);
                 deriveKey(receiveKey_, 'C', kBytes, h);
+                deriveKey(receiveIv_, 'A', kBytes, h);
                 send({sshx::kMsgNewKeys});
-                sendCipher_.emplace(sendKey);
+                sendCipher_.set(cipherOut_, sendKey, sendIv);
                 if (strict())
                     sendSequence_ = 0;
                 if (keyExchanges == 0 && options_.extInfo) {
@@ -289,7 +334,7 @@ private:
                 break;
             }
             case sshx::kMsgNewKeys:
-                receiveCipher_.emplace(receiveKey_);
+                receiveCipher_.set(cipherIn_, receiveKey_, receiveIv_);
                 if (strict())
                     receiveSequence_ = 0;
                 ++keyExchanges;
@@ -301,10 +346,11 @@ private:
 
     ServerOptions options_;
     std::optional<crypto::Ed25519Key> hostKey_;
-    std::optional<crypto::SshChaChaPoly> sendCipher_, receiveCipher_;
+    Cipher sendCipher_, receiveCipher_;
+    std::string cipherIn_, cipherOut_;
     std::uint32_t sendSequence_ = 0, receiveSequence_ = 0;
     ByteVector in_, kexInit_, clientKexInit_;
-    std::uint8_t receiveKey_[64];
+    std::uint8_t receiveKey_[64], receiveIv_[64];
     bool kexInitSent_ = false, strict_ = false;
 };
 

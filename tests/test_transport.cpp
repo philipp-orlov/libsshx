@@ -156,7 +156,7 @@ TEST(keyExchangeFailures)
         {[](ServerOptions& o) { o.lowOrderPoint = true; }, "the shared secret is zero"},
         {[](ServerOptions& o) { o.secondKexInit = true; }, "a second KEXINIT in one key exchange"},
         {[](ServerOptions& o) { o.kexNames = "diffie-hellman-group14-sha256"; }, "no common key exchange algorithm"},
-        {[](ServerOptions& o) { o.hostKeyNames = "rsa-sha2-512"; }, "no common host key algorithm"},
+        {[](ServerOptions& o) { o.hostKeyNames = "ssh-dss"; }, "no common host key algorithm"},
         {[](ServerOptions& o) { o.cipherNames = "aes128-ctr"; }, "no common cipher, client to server"},
         {[](ServerOptions& o) { o.compressionNames = "zlib"; }, "no common compression"},
         {[](ServerOptions& o) { o.version = "SSH-1.5-old"; }, "the server does not speak SSH 2.0"},
@@ -334,6 +334,96 @@ TEST(rekey)
             CHECK(!link.server.failed);
         }
     }
+}
+
+TEST(aesGcm)
+{
+    if (!crypto::aesAvailable())
+        return;
+    for (const char* cipher : {"aes256-gcm@openssh.com", "aes128-gcm@openssh.com"}) {
+        sshx::TransportConfig config;
+        config.ciphers = cipher;
+        Link link({}, config);
+        link.pump();
+        CHECK(link.client.ready());
+        CHECK_EQ(std::string(link.client.cipherAlgorithm()), std::string(cipher));
+        // Packets of each size near the block size, in the two directions; then a rekey, and packets again.
+        for (int round = 0; round < 2; ++round) {
+            for (std::size_t size = 1; size < 70; ++size) {
+                const ByteVector up = payloadOf(90, size), down = payloadOf(94, size + 5);
+                CHECK(sendFromClient(link, up));
+                link.server.send(down);
+                link.pump();
+                CHECK(link.server.received.back() == up);
+                CHECK(link.events.back().data == down);
+            }
+            const ByteVector large = payloadOf(94, 150000);
+            CHECK(sendFromClient(link, large));
+            link.server.send(large);
+            link.pump();
+            CHECK(link.server.received.back() == large);
+            CHECK(link.events.back().data == large);
+            if (round == 0) {
+                link.client.rekey();
+                link.pump();
+                CHECK_EQ(link.client.keyExchanges(), 2u);
+            }
+        }
+        CHECK(!link.server.failed);
+        CHECK(!link.saw(Type::Failed));
+
+        // A changed bit in the data, in the tag and in the length.
+        for (const std::size_t at : {std::size_t(9), std::size_t(4 + 32 + 3), std::size_t(3)}) {
+            Link bad({}, config);
+            bad.pump();
+            bad.server.send(payloadOf(94, 20));  // a packet of 32 bytes
+            bad.server.out[bad.server.lastPacketAt + at] ^= at == 3 ? 16 : 1;
+            bad.server.send(payloadOf(94, 20));
+            bad.pump();
+            CHECK_EQ(failure(bad), std::string("bad packet tag"));
+        }
+        // A length that is not a multiple of the block.
+        Link bad({}, config);
+        bad.pump();
+        bad.server.send(payloadOf(94, 20));
+        bad.server.out[bad.server.lastPacketAt + 3] ^= 8;
+        bad.pump();
+        CHECK_EQ(failure(bad), std::string("bad packet length"));
+    }
+}
+
+TEST(configuredAlgorithms)
+{
+    // The transport offers the names of the owner that the library has, in the sequence of the owner.
+    sshx::TransportConfig config;
+    config.hostKeyAlgorithms = "ssh-dss,rsa-sha2-256,ssh-ed25519,rsa-sha2-256";
+    {
+        Link link({}, config);
+        link.pump();
+        CHECK(link.client.ready());
+        CHECK_EQ(link.server.clientHostKeyNames, std::string("rsa-sha2-256,ssh-ed25519"));
+        // A rekey offers only the algorithm of the first key exchange.
+        link.client.rekey();
+        link.pump();
+        CHECK_EQ(link.server.clientHostKeyNames, std::string("ssh-ed25519"));
+        CHECK_EQ(link.client.keyExchanges(), 2u);
+    }
+    // With no known name, the transport offers each algorithm of the library.
+    config.hostKeyAlgorithms = "ssh-dss";
+    config.ciphers = "aes128-cbc";
+    {
+        Link link({}, config);
+        link.pump();
+        CHECK(link.client.ready());
+        CHECK_EQ(link.server.clientHostKeyNames, std::string("ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256"));
+        CHECK_EQ(std::string(link.client.cipherAlgorithm()), std::string("chacha20-poly1305@openssh.com"));
+    }
+    // The server signs with Ed25519 and calls it RSA: refused.
+    ServerOptions options;
+    options.hostKeyNames = "rsa-sha2-512";
+    Link link(options);
+    link.pump();
+    CHECK_EQ(failure(link), std::string("bad host key signature"));
 }
 
 TEST(rekeyWithOtherHostKeyFails)

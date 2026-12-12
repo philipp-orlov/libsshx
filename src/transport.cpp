@@ -5,15 +5,16 @@
 
 #include <cstring>
 
-#include "crypt/ed25519.hpp"
 #include "crypt/random.hpp"
 #include "crypt/x25519.hpp"
+#include "sshx/host_key.hpp"
 
 namespace sshx {
 
 namespace {
 
-constexpr std::size_t kInCapacity = 4 + kMaxPacket + crypto::SshChaChaPoly::kTagBytes;
+constexpr std::size_t kTagBytes = 16;
+constexpr std::size_t kInCapacity = 4 + kMaxPacket + kTagBytes;
 constexpr std::size_t kOutCapacity = 1024 * 1024;
 constexpr std::size_t kOutReserve = 4096;  ///< output space that send() leaves for the packets of the transport
 constexpr std::size_t kMaxBanner = 8192;   ///< the most bytes before and in the version line of the server
@@ -23,8 +24,8 @@ constexpr std::uint64_t kRekeyBytes = std::uint64_t(1) << 30;
 constexpr std::string_view kKexNames = "curve25519-sha256,curve25519-sha256@libssh.org";
 constexpr std::string_view kFirstKexExtra = ",ext-info-c,kex-strict-c-v00@openssh.com";
 constexpr std::string_view kStrictServer = "kex-strict-s-v00@openssh.com";
-constexpr std::string_view kHostKeyNames = "ssh-ed25519";
-constexpr std::string_view kCipherNames = "chacha20-poly1305@openssh.com";
+constexpr std::string_view kChaChaName = "chacha20-poly1305@openssh.com";
+constexpr std::string_view kGcmNames = "aes256-gcm@openssh.com,aes128-gcm@openssh.com";
 // The cipher authenticates, so no MAC is used. The list is not empty because some servers refuse an empty list.
 constexpr std::string_view kMacNames = "hmac-sha2-256,hmac-sha2-512";
 
@@ -52,6 +53,35 @@ void hashString(hash::Sha256& digest, const void* data, std::size_t size) noexce
 
 std::string_view firstName(std::string_view list) noexcept { return list.substr(0, list.find(',')); }
 
+/// Writes to `out` the names of `wanted` that `supported` has, in the sequence of `wanted`. With no such name, or
+/// with a list that has no space in `out`, it writes `supported`. Returns the size.
+std::size_t filterNames(char* out, std::size_t capacity, std::string_view wanted, std::string_view supported) noexcept
+{
+    std::size_t size = 0;
+    while (!wanted.empty()) {
+        const std::size_t comma = wanted.find(',');
+        const std::string_view name = wanted.substr(0, comma);
+        if (nameListHas(supported, name) && !nameListHas({out, size}, name)) {
+            if (size + 1 + name.size() > capacity) {
+                size = 0;
+                break;
+            }
+            if (size)
+                out[size++] = ',';
+            std::memcpy(out + size, name.data(), name.size());
+            size += name.size();
+        }
+        if (comma == std::string_view::npos)
+            break;
+        wanted.remove_prefix(comma + 1);
+    }
+    if (size == 0) {
+        std::memcpy(out, supported.data(), supported.size());
+        size = supported.size();
+    }
+    return size;
+}
+
 }  // namespace
 
 Transport::Transport(const TransportConfig& config)
@@ -61,6 +91,16 @@ Transport::Transport(const TransportConfig& config)
     outEnd_ = kClientVersion.size();
     out_[outEnd_++] = '\r';
     out_[outEnd_++] = '\n';
+    char ciphers[128];
+    std::size_t size = kChaChaName.size();
+    std::memcpy(ciphers, kChaChaName.data(), size);
+    if (crypto::aesAvailable()) {
+        ciphers[size++] = ',';
+        std::memcpy(ciphers + size, kGcmNames.data(), kGcmNames.size());
+        size += kGcmNames.size();
+    }
+    cipherNamesSize_ = filterNames(cipherNames_, sizeof cipherNames_, config_.ciphers, {ciphers, size});
+    hostKeyNamesSize_ = filterNames(hostKeyNames_, sizeof hostKeyNames_, config_.hostKeyAlgorithms, kHostKeyAlgorithms);
     sendKexInit();
     kex_ = Kex::SentInit;
 }
@@ -72,8 +112,35 @@ Transport::~Transport()
     crypto::secureClear(sharedMpint_, sizeof sharedMpint_);
     crypto::secureClear(newSendKey_, sizeof newSendKey_);
     crypto::secureClear(newReceiveKey_, sizeof newReceiveKey_);
+    crypto::secureClear(sendCipher_.nonce, sizeof sendCipher_.nonce);
+    crypto::secureClear(receiveCipher_.nonce, sizeof receiveCipher_.nonce);
     crypto::secureClear(in_.get(), kInCapacity);
     crypto::secureClear(out_.get(), kOutCapacity);
+}
+
+void Transport::PacketCipher::set(std::string_view name, const std::uint8_t* key, const std::uint8_t* iv) noexcept
+{
+    chacha.reset();
+    gcm.reset();
+    if (name == kChaChaName)
+        chacha.emplace(key);
+    else
+        gcm.emplace(key, name.substr(0, 6) == "aes256" ? 32 : 16);
+    std::memcpy(nonce, iv, sizeof nonce);
+}
+
+/// Adds 1 to the counter of 8 bytes in the nonce (RFC 5647, section 7.1).
+void Transport::PacketCipher::nextNonce() noexcept
+{
+    for (int i = 11; i >= 4 && ++nonce[i] == 0; --i) {
+    }
+}
+
+/// The host key algorithms of this KEXINIT. A rekey offers only the algorithm of the first key exchange: the
+/// server must show the same host key.
+std::string_view Transport::offeredHostKeys() const noexcept
+{
+    return ready_ ? hostKeyName_ : std::string_view(hostKeyNames_, hostKeyNamesSize_);
 }
 
 void Transport::random(void* out, std::size_t size) noexcept
@@ -192,28 +259,37 @@ Transport::Read Transport::readPacket(Bytes& payload, Event& event) noexcept
     const std::size_t have = inEnd_ - inBegin_;
     if (have < 4)
         return Read::NeedMore;
-    const bool encrypted = receiveCipher_.has_value();
+    const bool encrypted = receiveCipher_.active();
+    const std::size_t block = receiveCipher_.block();
     if (!lengthKnown_) {
-        if (encrypted) {
+        if (receiveCipher_.chacha) {
             std::uint8_t length[4];
-            receiveCipher_->cryptLength(length, packet, receiveSequence_);
+            receiveCipher_.chacha->cryptLength(length, packet, receiveSequence_);
             packetLength_ = loadBe32(length);
         } else {
-            packetLength_ = loadBe32(packet);
+            packetLength_ = loadBe32(packet);  // AES-GCM does not encrypt the length
         }
         // The length is not authenticated yet: check it before the transport waits for that many bytes. A packet
-        // is a multiple of 8 bytes; the length field counts in that only when the packet is not encrypted.
+        // is a multiple of the block; the length field counts in that only when the packet is not encrypted.
         const std::size_t aligned = encrypted ? packetLength_ : packetLength_ + 4;
-        if (packetLength_ > kMaxPacket || packetLength_ < (encrypted ? 8u : 12u) || aligned % 8 != 0) {
+        if (packetLength_ > kMaxPacket || packetLength_ < (encrypted ? block : 12u) || aligned % block != 0) {
             event = fail(Disconnect::ProtocolError, "bad packet length");
             return Read::Bad;
         }
         lengthKnown_ = true;
     }
-    const std::size_t total = 4 + packetLength_ + (encrypted ? crypto::SshChaChaPoly::kTagBytes : 0);
+    const std::size_t total = 4 + packetLength_ + (encrypted ? kTagBytes : 0);
     if (have < total)
         return Read::NeedMore;
-    if (encrypted && !receiveCipher_->open(packet, packet, 4 + packetLength_, receiveSequence_)) {
+    bool opened = true;
+    if (receiveCipher_.chacha) {
+        opened = receiveCipher_.chacha->open(packet, packet, 4 + packetLength_, receiveSequence_);
+    } else if (receiveCipher_.gcm) {
+        opened = receiveCipher_.gcm->open(packet + 4, receiveCipher_.nonce, packet, 4, packet + 4, packetLength_,
+                                          packet + 4 + packetLength_);
+        receiveCipher_.nextNonce();
+    }
+    if (!opened) {
         event = fail(Disconnect::MacError, "bad packet tag");
         return Read::Bad;
     }
@@ -293,9 +369,10 @@ void Transport::sendKexInit() noexcept
     writer.u32(std::uint32_t(kKexNames.size() + extra.size()));
     writer.raw(kKexNames.data(), kKexNames.size());
     writer.raw(extra.data(), extra.size());
-    writer.string(kHostKeyNames);
-    writer.string(kCipherNames);  // client to server
-    writer.string(kCipherNames);  // server to client
+    const std::string_view ciphers(cipherNames_, cipherNamesSize_);
+    writer.string(offeredHostKeys());
+    writer.string(ciphers);  // client to server
+    writer.string(ciphers);  // server to client
     writer.string(kMacNames);
     writer.string(kMacNames);
     writer.string("none");  // compression
@@ -340,13 +417,15 @@ bool Transport::onKexInit(Bytes payload, Event& event) noexcept
     }
     anyPacketReceived_ = true;
 
+    const std::string_view ourHostKeys = offeredHostKeys(), ourCiphers(cipherNames_, cipherNamesSize_);
     kexName_ = chooseName(kKexNames, kex);
-    hostKeyName_ = chooseName(kHostKeyNames, hostKey);
-    cipherName_ = chooseName(kCipherNames, cipherOut);
-    const char* missing = kexName_.empty()                             ? "no common key exchange algorithm"
-                          : hostKeyName_.empty()                       ? "no common host key algorithm"
-                          : cipherName_.empty()                        ? "no common cipher, client to server"
-                          : chooseName(kCipherNames, cipherIn).empty() ? "no common cipher, server to client"
+    hostKeyName_ = chooseName(ourHostKeys, hostKey);
+    cipherName_ = chooseName(ourCiphers, cipherOut);
+    cipherInName_ = chooseName(ourCiphers, cipherIn);
+    const char* missing = kexName_.empty()        ? "no common key exchange algorithm"
+                          : hostKeyName_.empty()  ? "no common host key algorithm"
+                          : cipherName_.empty()   ? "no common cipher, client to server"
+                          : cipherInName_.empty() ? "no common cipher, server to client"
                           : !nameListHas(compressionOut, "none") || !nameListHas(compressionIn, "none")
                               ? "no common compression"
                               : nullptr;
@@ -364,7 +443,7 @@ bool Transport::onKexInit(Bytes payload, Event& event) noexcept
     hashString(exchange_, kexInit_, kexInitSize_);
     hashString(exchange_, payload.data, payload.size);
 
-    ignoreNextKex_ = guessFollows && (firstName(kex) != firstName(kKexNames) || firstName(hostKey) != firstName(kHostKeyNames));
+    ignoreNextKex_ = guessFollows && (firstName(kex) != firstName(kKexNames) || firstName(hostKey) != firstName(ourHostKeys));
 
     random(ephemeralPrivate_, sizeof ephemeralPrivate_);
     crypto::x25519Public(ephemeralPublic_, ephemeralPrivate_);
@@ -409,14 +488,8 @@ bool Transport::onKexReply(Bytes payload, Event& event) noexcept
     exchange_.update(sharedMpint_, sharedMpintSize_);
     exchange_.finish(exchangeHash_);
 
-    // The host key signs the exchange hash. The key and the signature are each: string algorithm, string value.
-    Reader keyReader(hostKey), signatureReader(signature);
-    const Bytes keyName = keyReader.string(), publicKey = keyReader.string();
-    const Bytes signatureName = signatureReader.string(), signatureValue = signatureReader.string();
-    if (!keyReader.done() || !signatureReader.done() || !keyName.equals(hostKeyName_) ||
-        !signatureName.equals(hostKeyName_) || publicKey.size != crypto::kEd25519PublicBytes ||
-        signatureValue.size != crypto::kEd25519SignatureBytes ||
-        !crypto::ed25519Verify(publicKey.data, exchangeHash_, sizeof exchangeHash_, signatureValue.data)) {
+    // The host key signs the exchange hash.
+    if (!verifySignature(hostKeyName_, hostKey, signature, {exchangeHash_, sizeof exchangeHash_})) {
         event = fail(Disconnect::KeyExchangeFailed, "bad host key signature");
         return true;
     }
@@ -478,11 +551,17 @@ void Transport::finishKex() noexcept
         std::memcpy(sessionId_, exchangeHash_, sizeof sessionId_);
     deriveKey(newSendKey_, 'C');
     deriveKey(newReceiveKey_, 'D');
+    std::uint8_t iv[64];
+    deriveKey(iv, 'A');
+    std::memcpy(newSendIv_, iv, sizeof newSendIv_);
+    deriveKey(iv, 'B');
+    std::memcpy(newReceiveIv_, iv, sizeof newReceiveIv_);
+    crypto::secureClear(iv, sizeof iv);
     const std::uint8_t message = kMsgNewKeys;
     if (!writePacket({&message, 1}, {}))
         outputOverflow_ = true;
     // Each packet after our NEWKEYS has the new key. With strict KEX the sequence number starts again.
-    sendCipher_.emplace(newSendKey_);
+    sendCipher_.set(cipherName_, newSendKey_, newSendIv_);
     crypto::secureClear(newSendKey_, sizeof newSendKey_);
     if (strict_)
         sendSequence_ = 0;
@@ -496,7 +575,7 @@ bool Transport::onNewKeys(Bytes payload, Event& event) noexcept
         event = fail(Disconnect::ProtocolError, "NEWKEYS at the wrong time");
         return true;
     }
-    receiveCipher_.emplace(newReceiveKey_);
+    receiveCipher_.set(cipherInName_, newReceiveKey_, newReceiveIv_);
     crypto::secureClear(newReceiveKey_, sizeof newReceiveKey_);
     crypto::secureClear(exchangeHash_, sizeof exchangeHash_);
     crypto::secureClear(sharedMpint_, sizeof sharedMpint_);
@@ -535,15 +614,15 @@ bool Transport::onExtInfo(Bytes payload, Event& event) noexcept
 bool Transport::writePacket(Bytes head, Bytes body) noexcept
 {
     const std::size_t payload = head.size + body.size;
-    const bool encrypted = sendCipher_.has_value();
-    // The packet is a multiple of 8 bytes, with 4 padding bytes or more. The length field counts only when the
+    const bool encrypted = sendCipher_.active();
+    // The packet is a multiple of the block, with 4 padding bytes or more. The length field counts only when the
     // packet is not encrypted.
-    const std::size_t unpadded = (encrypted ? 1 : 5) + payload;
-    std::size_t padding = 8 - unpadded % 8;
+    const std::size_t block = sendCipher_.block(), unpadded = (encrypted ? 1 : 5) + payload;
+    std::size_t padding = block - unpadded % block;
     if (padding < 4)
-        padding += 8;
+        padding += block;
     const std::size_t packetLength = 1 + payload + padding;
-    const std::size_t total = 4 + packetLength + (encrypted ? crypto::SshChaChaPoly::kTagBytes : 0);
+    const std::size_t total = 4 + packetLength + (encrypted ? kTagBytes : 0);
     if (packetLength > kMaxPacket || kOutCapacity - outEnd_ < total)
         return false;
     std::uint8_t* packet = out_.get() + outEnd_;
@@ -554,8 +633,12 @@ bool Transport::writePacket(Bytes head, Bytes body) noexcept
     if (body.size)
         std::memcpy(packet + 5 + head.size, body.data, body.size);
     random(packet + 5 + payload, padding);
-    if (encrypted)
-        sendCipher_->seal(packet, packet, 4 + packetLength, sendSequence_);
+    if (sendCipher_.chacha) {
+        sendCipher_.chacha->seal(packet, packet, 4 + packetLength, sendSequence_);
+    } else if (sendCipher_.gcm) {
+        sendCipher_.gcm->seal(packet + 4, packet + 4 + packetLength, sendCipher_.nonce, packet, 4, packet + 4, packetLength);
+        sendCipher_.nextNonce();
+    }
     ++sendSequence_;
     outEnd_ += total;
     sentBytes_ += total;

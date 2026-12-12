@@ -41,7 +41,8 @@ if(NOT TARGET core::crypt)
     add_subdirectory("${SSHX_LIBCORE_DIR}" libcore EXCLUDE_FROM_ALL)
 endif()
 
-add_library(sshx STATIC src/agent.cpp src/auth.cpp src/channel.cpp src/key_file.cpp src/transport.cpp)
+add_library(sshx STATIC src/agent.cpp src/auth.cpp src/channel.cpp src/host_key.cpp src/key_file.cpp src/known_hosts.cpp
+                        src/transport.cpp)
 add_library(sshx::sshx ALIAS sshx)
 target_include_directories(sshx PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_compile_features(sshx PUBLIC cxx_std_17)
@@ -62,7 +63,7 @@ endforeach()
 
 # Fuzz targets (fuzz/). Run one: fuzz_packet -max_total_time=3600 <corpus directory>
 if(SSHX_BUILD_FUZZ)
-    foreach(target packet kex keyfile)
+    foreach(target packet kex keyfile known_hosts)
         add_executable(fuzz_${target} fuzz/fuzz_${target}.cpp)
         target_link_libraries(fuzz_${target} PRIVATE sshx::sshx core::base)
         target_link_options(fuzz_${target} PRIVATE -fsanitize=fuzzer)
@@ -71,7 +72,7 @@ if(SSHX_BUILD_FUZZ)
 endif()
 
 if(SSHX_BUILD_TESTS)
-    foreach(name wire transport key_file auth channel)
+    foreach(name wire transport host_key known_hosts key_file auth channel)
         add_executable(sshx_test_${name} tests/test_${name}.cpp)
         target_link_libraries(sshx_test_${name} PRIVATE sshx::sshx core::base)
         target_include_directories(sshx_test_${name} PRIVATE "${SSHX_LIBCORE_DIR}/libbase/tests")

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
-// sshx_probe HOST [PORT] [USER]: the interoperability check of the transport. It connects, runs the key exchange,
+// sshx_probe [--cipher NAMES] [--hostkey NAMES] HOST [PORT] [USER]: the interoperability check of the transport. It connects, runs the key exchange,
 // prints the algorithms and the fingerprint of the host key, asks for the service ssh-userauth, and asks for the
 // authentication methods of USER with the method "none". Exit code 0 when each step passed. It accepts each host key:
 // it is a test tool. It runs no second key exchange: OpenSSH refuses one before the authentication.
@@ -32,8 +32,14 @@ std::string fingerprint(sshx::Bytes blob)
 
 int main(int argc, char** argv)
 {
+    sshx::TransportConfig config;
+    while (argc > 3 && (std::string(argv[1]) == "--cipher" || std::string(argv[1]) == "--hostkey")) {
+        (std::string(argv[1]) == "--cipher" ? config.ciphers : config.hostKeyAlgorithms) = argv[2];
+        argv += 2;
+        argc -= 2;
+    }
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s HOST [PORT] [USER]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s [--cipher NAMES] [--hostkey NAMES] HOST [PORT] [USER]\n", argv[0]);
         return 2;
     }
     const std::string host = argv[1], user = argc > 3 ? argv[3] : "nobody";
@@ -110,7 +116,7 @@ int main(int argc, char** argv)
             step = Step::Failed;
             return;
         }
-        link = std::make_unique<sshx::NetTransport>(loop, net::socket_t(fd), onEvent);
+        link = std::make_unique<sshx::NetTransport>(loop, net::socket_t(fd), onEvent, config);
     });
     bool timeout = false;
     loop.addTimer(std::chrono::seconds(20), [&] { timeout = true; });

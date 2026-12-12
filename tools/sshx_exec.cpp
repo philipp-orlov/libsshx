@@ -9,6 +9,7 @@
 //   --send BYTES           send that many bytes to the input of the command, then the end of the input
 //   --count                do not print the output; print its size and its SHA-256
 // The bytes of --send are the numbers 0 to 250 again and again. It accepts each host key: it is a test tool.
+// The environment variable SSHX_CIPHER gives the ciphers to offer.
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -212,7 +213,10 @@ int main(int argc, char** argv)
             run.result = 255;
             return;
         }
-        run.link = std::make_unique<sshx::NetTransport>(run.loop, net::socket_t(fd), [&](const sshx::Event& event) { run.onEvent(event); });
+        sshx::TransportConfig config;
+        if (const char* cipher = std::getenv("SSHX_CIPHER"))
+            config.ciphers = cipher;
+        run.link = std::make_unique<sshx::NetTransport>(run.loop, net::socket_t(fd), [&](const sshx::Event& event) { run.onEvent(event); }, config);
     });
     run.loop.runWhile([&] { return run.result < 0; });
     if (run.count) {
