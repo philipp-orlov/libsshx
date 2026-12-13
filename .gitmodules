@@ -1,4 +1,3 @@
 [submodule "deps/libcore"]
 	path = deps/libcore
 	url = ../libcore
-	branch = develop/libcrypt
