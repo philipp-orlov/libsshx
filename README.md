@@ -16,8 +16,11 @@ WARNING: Do not release libsshx before a person with cryptography experience rev
 | `sshx/key_file.hpp` | The OpenSSH private key file with an Ed25519 key, plain or encrypted |
 | `sshx/agent.hpp` | The messages of the SSH agent protocol |
 | `sshx/auth.hpp` | The authentication: none, password, public key, keyboard-interactive (RFC 4252, RFC 4256) |
-| `sshx/channel.hpp` | Channels and flow control: session, terminal, shell, exec, subsystem (RFC 4254) |
-| `sshx/net_transport.hpp`, `sshx/net_agent.hpp` | The connectors on libnet of libcore (the library `sshx::net`) |
+| `sshx/channel.hpp` | Channels and flow control: session, terminal, shell, exec, subsystem, `direct-tcpip`, `tcpip-forward`, agent forwarding (RFC 4254) |
+| `sshx/tunnel.hpp` | A connection inside a `direct-tcpip` channel of another connection (ProxyJump) |
+| `sshx/sftp.hpp` | SFTP version 3 with the OpenSSH extensions `posix-rename`, `statvfs`, `fsync`, `limits`, `copy-data`, `home-directory`; a file copy with 64 requests in flight at most |
+| `sshx/config.hpp` | A subset of the ssh config file. Each keyword that the reader does not know gives a warning. |
+| `sshx/net_transport.hpp`, `sshx/net_agent.hpp`, `sshx/net_pipe.hpp` | The connectors on libnet of libcore (the library `sshx::net`) |
 
 ## Algorithms
 
@@ -42,11 +45,13 @@ WARNING: Do not release libsshx before a person with cryptography experience rev
 |---|---|
 | Unit tests against a fake server | `ctest` |
 | Sanitizers | Configure with `-DSSHX_SANITIZE=address,undefined` |
-| Fuzzers | Configure with `-DCMAKE_CXX_COMPILER=clang++ -DSSHX_BUILD_FUZZ=ON`, then `fuzz_packet -max_total_time=3600 <corpus directory>`. The other targets: `fuzz_kex`, `fuzz_keyfile`, `fuzz_known_hosts`. |
+| Fuzzers | Configure with `-DCMAKE_CXX_COMPILER=clang++ -DSSHX_BUILD_FUZZ=ON`, then `fuzz_packet -max_total_time=3600 <corpus directory>`. The other targets: `fuzz_kex`, `fuzz_keyfile`, `fuzz_known_hosts`, `fuzz_sftp`, `fuzz_config`. |
 | Interoperability servers (Linux, sudo) | `tests/interop/servers.sh start <directory> [port]` starts OpenSSH, Dropbear, and OpenSSH with only an RSA and only an ECDSA host key |
 | Transport | `tests/interop/run_transport.sh <sshx_probe> <host> <port> <directory>/client` |
 | Authentication | `tests/interop/run.sh <sshx_login> <host> <port> <directory>/client` |
 | Channels | `tests/interop/run_channels.sh <sshx_exec> <host> <port> <directory>/client` |
+| SFTP | `tests/interop/run_sftp.sh`; see the first lines of the script for its parameters |
+| Forwards and ProxyJump | `tests/interop/run_forward.sh`; see the first lines of the script for its parameters |
 
 ## Safety rules of the parser
 
@@ -54,7 +59,8 @@ WARNING: Do not release libsshx before a person with cryptography experience rev
 2. Each reader checks the bounds of each field. The first bad field ends the connection.
 3. The transport refuses a second KEXINIT in one key exchange.
 4. With strict KEX, the transport refuses each message before NEWKEYS that is not of the key exchange, and it starts the sequence numbers again after NEWKEYS.
-5. The channel layer limits the count of channels.
+5. The channel layer limits the count of channels and of forwarded ports. The host can open only a channel that the client asked for.
+6. The SFTP reader refuses a packet longer than its limit, and limits the count of requests in flight.
 
 ## License
 
