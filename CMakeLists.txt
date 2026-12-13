@@ -42,7 +42,7 @@ if(NOT TARGET core::crypt)
 endif()
 
 add_library(sshx STATIC src/agent.cpp src/auth.cpp src/channel.cpp src/config.cpp src/host_key.cpp src/key_file.cpp
-                        src/known_hosts.cpp src/sftp.cpp src/transport.cpp)
+                        src/known_hosts.cpp src/sftp.cpp src/transport.cpp src/tunnel.cpp)
 add_library(sshx::sshx ALIAS sshx)
 target_include_directories(sshx PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_compile_features(sshx PUBLIC cxx_std_17)
@@ -50,12 +50,12 @@ target_link_libraries(sshx PUBLIC core::crypt core::hash PRIVATE core::base core
 core_target_defaults(sshx)
 
 # The connectors on libnet, and the tools that check the transport and the authentication with a real server.
-add_library(sshx_net STATIC src/net_agent.cpp src/net_transport.cpp)
+add_library(sshx_net STATIC src/net_agent.cpp src/net_pipe.cpp src/net_transport.cpp)
 add_library(sshx::net ALIAS sshx_net)
 target_link_libraries(sshx_net PUBLIC sshx::sshx core::net)
 core_target_defaults(sshx_net)
 
-foreach(tool probe login exec sftp)
+foreach(tool probe login exec sftp forward)
     add_executable(sshx_${tool} tools/sshx_${tool}.cpp)
     target_link_libraries(sshx_${tool} PRIVATE sshx::net core::base)
     core_target_defaults(sshx_${tool})

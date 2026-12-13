@@ -1,8 +1,9 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
-// The channels of a connection (RFC 4254): session channels with a terminal, a shell, a command or a subsystem, and
-// the flow control of each channel. Like the transport, this layer does no I/O and keeps no data: it sends through
+// The channels of a connection (RFC 4254): session channels with a terminal, a shell, a command or a subsystem,
+// channels to a TCP port that the server connects to (direct-tcpip), channels of a port that the server listens on
+// (tcpip-forward), channels to the agent of the user, and the flow control of each channel. Like the transport, this layer does no I/O and keeps no data: it sends through
 // the transport, and the owner gives it the packets of the transport.
 //
 //   sshx::Channels channels(transport);
@@ -52,6 +53,9 @@ enum class ChannelRequest : std::uint8_t
     Exec,
     Subsystem,
     Keepalive,  ///< the answer to keepalive(): RequestOk and RequestFailed both show that the server is there
+    Agent,          ///< requestAgent(); also the kind of an Incoming channel to the agent
+    Forward,        ///< requestForward(): `code` is the port. Also the kind of an Incoming channel of that port.
+    CancelForward,  ///< cancelForward()
 };
 
 struct ChannelEvent
@@ -70,6 +74,8 @@ struct ChannelEvent
         ExitStatus,     ///< `code`: the exit code of the program
         ExitSignal,     ///< `text`: the signal that ended the program, "TERM" for example
         Writable,       ///< the server opened its window: write() takes bytes again
+        Incoming,       ///< the server opened a channel: `request` is Forward (`text` and `code`: the address and the
+                        ///< port that the server listens on) or Agent. Call accept() or refuse().
         Failed,         ///< a bad packet: `text`. The transport is disconnected.
     };
     Type type = Type::None;
@@ -109,6 +115,25 @@ public:
 
     /// Opens a session channel. Returns its number, or -1. The Opened or OpenFailed event follows.
     int openSession() noexcept;
+    /// Opens a channel to `host`:`port`: the server connects there ("direct-tcpip", the -L of ssh, and ProxyJump).
+    /// `originHost` and `originPort` tell the server where the connection came from. Returns the number, or -1.
+    int openDirect(std::string_view host, std::uint16_t port, std::string_view originHost = "127.0.0.1",
+                   std::uint16_t originPort = 0) noexcept;
+
+    // ---- channels that the server opens
+    /// Asks the server to listen on `bindAddress`:`port` ("tcpip-forward", the -R of ssh). A RequestOk event with
+    /// the port, or a RequestFailed event, follows. For each connection to the port an Incoming event comes then.
+    /// Port 0: the server selects the port. A maximum of 16 ports.
+    bool requestForward(std::string_view bindAddress, std::uint16_t port) noexcept;
+    /// Stops a listener that a RequestOk event confirmed. `port`: the port of that event.
+    bool cancelForward(std::string_view bindAddress, std::uint16_t port) noexcept;
+    /// Asks the server to give the programs of the session channel a way to the agent of the user
+    /// ("auth-agent-req@openssh.com", the -A of ssh). After its RequestOk event, Incoming events with Agent can come.
+    bool requestAgent(std::uint32_t channel) noexcept;
+    /// Confirms an Incoming channel: it is open then. False when the transport cannot send now.
+    bool accept(std::uint32_t channel) noexcept;
+    /// Refuses an Incoming channel. Its number is free again.
+    bool refuse(std::uint32_t channel) noexcept;
     // ---- requests on a session channel. For the first five a RequestOk or RequestFailed event follows.
     /// `term`: the value of TERM. The size is in characters, and in pixels (0: not known).
     bool requestPty(std::uint32_t channel, std::string_view term, std::uint32_t columns, std::uint32_t rows,
@@ -146,6 +171,7 @@ private:
     struct State;
 
     Channel* find(std::uint32_t channel, bool open) const noexcept;
+    int open(std::string_view type, Bytes fields) noexcept;
     bool request(std::uint32_t channel, std::string_view type, bool wantReply, ChannelRequest kind, Bytes fields) noexcept;
     bool sendSmall(std::uint8_t type, std::uint32_t first, std::uint32_t second, int fields) noexcept;
     ChannelEvent bad(std::string_view text) noexcept;

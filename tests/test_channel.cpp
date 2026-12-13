@@ -3,6 +3,7 @@
 
 // The channel layer against the fake server: the test reads each message of the client and writes each message of
 // the server by hand.
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -10,6 +11,7 @@
 #include "mini_test.hpp"
 #include "payload.hpp"
 #include "sshx/channel.hpp"
+#include "sshx/tunnel.hpp"
 
 using sshx::ChannelEvent;
 using sshx::ChannelRequest;
@@ -295,6 +297,225 @@ TEST(answersWaitForTheKeyExchange)
     CHECK(session.clientSent() == Payload().byte(97).u32(kRemote).bytes);
     CHECK(!session.link.client.ended());
     CHECK_EQ(session.channels.openSession(), 0);
+}
+
+TEST(directChannel)
+{
+    Session session;
+    const int id = session.channels.openDirect("inner.example.com", 8080, "127.0.0.1", 50000);
+    CHECK_EQ(id, 0);
+    CHECK(session.clientSent() == Payload().byte(90).string("direct-tcpip").u32(0).u32(2 * 1024 * 1024).u32(32768)
+                                      .string("inner.example.com").u32(8080).string("127.0.0.1").u32(50000).bytes);
+    CHECK(session.serverSends(Payload().byte(91).u32(0).u32(kRemote).u32(1000).u32(400)).type == Type::Opened);
+    CHECK_EQ(session.channels.write(0, "GET /", 5), std::size_t(5));
+    CHECK(session.clientSent() == Payload().byte(94).u32(kRemote).string("GET /").bytes);
+    // A refused connection.
+    const int second = session.channels.openDirect("closed.example.com", 1);
+    CHECK_EQ(second, 1);
+    session.clientSent();
+    const Seen failed = session.serverSends(Payload().byte(92).u32(1).u32(2).string("Connection refused").string(""));
+    CHECK(failed.type == Type::OpenFailed && failed.code == 2 && failed.text == "Connection refused");
+}
+
+TEST(forwardedPorts)
+{
+    Session session;
+    // No channel of the server before a request.
+    session.serverSends(Payload().byte(90).string("forwarded-tcpip").u32(30).u32(1000).u32(400).string("localhost").u32(9090)
+                            .string("10.0.0.1").u32(4000));
+    CHECK(session.clientSent() == Payload().byte(92).u32(30).u32(1).string("").string("").bytes);
+
+    CHECK(session.channels.requestForward("localhost", 9090));
+    CHECK(session.clientSent() == Payload().byte(80).string("tcpip-forward").byte(1).string("localhost").u32(9090).bytes);
+    CHECK(session.channels.requestForward("", 0));
+    session.clientSent();
+    CHECK(session.channels.requestForward("", 7070));
+    session.clientSent();
+    CHECK(session.channels.keepalive());
+    session.clientSent();
+    // Not before the answer.
+    session.serverSends(Payload().byte(90).string("forwarded-tcpip").u32(31).u32(1000).u32(400).string("localhost").u32(9090)
+                            .string("10.0.0.1").u32(4000));
+    CHECK(session.clientSent() == Payload().byte(92).u32(31).u32(1).string("").string("").bytes);
+    Seen answer = session.serverSends(Payload().byte(81));
+    CHECK(answer.type == Type::RequestOk && answer.request == ChannelRequest::Forward && answer.code == 9090);
+    answer = session.serverSends(Payload().byte(81).u32(45678));  // the port that the server selected
+    CHECK(answer.type == Type::RequestOk && answer.request == ChannelRequest::Forward && answer.code == 45678);
+    answer = session.serverSends(Payload().byte(82));
+    CHECK(answer.type == Type::RequestFailed && answer.request == ChannelRequest::Forward && answer.code == 7070);
+    answer = session.serverSends(Payload().byte(81));
+    CHECK(answer.type == Type::RequestOk && answer.request == ChannelRequest::Keepalive);
+
+    // A connection to the port: the owner accepts.
+    const Seen incoming = session.serverSends(Payload().byte(90).string("forwarded-tcpip").u32(32).u32(1000).u32(400)
+                                                  .string("localhost").u32(9090).string("10.0.0.1").u32(4000));
+    CHECK(incoming.type == Type::Incoming && incoming.request == ChannelRequest::Forward);
+    CHECK(incoming.text == "localhost" && incoming.code == 9090 && incoming.channel == 0);
+    CHECK(!session.channels.isOpen(0));
+    CHECK_EQ(session.channels.write(0, "x", 1), std::size_t(0));
+    CHECK(session.channels.accept(0));
+    CHECK(session.clientSent() == Payload().byte(91).u32(32).u32(0).u32(2 * 1024 * 1024).u32(32768).bytes);
+    CHECK(session.channels.isOpen(0));
+    CHECK(!session.channels.accept(0));
+    CHECK_EQ(session.channels.write(0, "hello", 5), std::size_t(5));
+    CHECK(session.clientSent() == Payload().byte(94).u32(32).string("hello").bytes);
+    const Seen data = session.serverSends(Payload().byte(94).u32(0).string("answer"));
+    CHECK(data.type == Type::Data && text(data.data) == "answer");
+    // A connection to the selected port: the owner refuses.
+    const Seen other = session.serverSends(Payload().byte(90).string("forwarded-tcpip").u32(33).u32(1000).u32(400)
+                                               .string("").u32(45678).string("10.0.0.1").u32(4001));
+    CHECK(other.type == Type::Incoming && other.code == 45678 && other.channel == 1);
+    CHECK(session.channels.refuse(1));
+    CHECK(session.clientSent() == Payload().byte(92).u32(33).u32(2).string("").string("").bytes);
+    CHECK(!session.channels.refuse(1));
+    // The port that the server refused, and a port after cancelForward, get no channel.
+    session.serverSends(Payload().byte(90).string("forwarded-tcpip").u32(34).u32(1000).u32(400).string("").u32(7070)
+                            .string("10.0.0.1").u32(4000));
+    CHECK(session.clientSent() == Payload().byte(92).u32(34).u32(1).string("").string("").bytes);
+    CHECK(!session.channels.cancelForward("", 7070));
+    CHECK(session.channels.cancelForward("localhost", 9090));
+    CHECK(session.clientSent() == Payload().byte(80).string("cancel-tcpip-forward").byte(1).string("localhost").u32(9090).bytes);
+    answer = session.serverSends(Payload().byte(81));
+    CHECK(answer.type == Type::RequestOk && answer.request == ChannelRequest::CancelForward);
+    session.serverSends(Payload().byte(90).string("forwarded-tcpip").u32(35).u32(1000).u32(400).string("localhost").u32(9090)
+                            .string("10.0.0.1").u32(4000));
+    CHECK(session.clientSent() == Payload().byte(92).u32(35).u32(1).string("").string("").bytes);
+    // A message on a channel that the client did not confirm ends the connection.
+    const Seen third = session.serverSends(Payload().byte(90).string("forwarded-tcpip").u32(36).u32(1000).u32(400)
+                                               .string("").u32(45678).string("10.0.0.1").u32(4001));
+    CHECK(third.type == Type::Incoming);
+    CHECK(session.serverSends(Payload().byte(94).u32(third.channel).string("early")).type == Type::Failed);
+}
+
+TEST(incomingChannelsObeyTheLimit)
+{
+    sshx::ChannelConfig config;
+    config.maxChannels = 2;
+    Session session(config);
+    CHECK(session.channels.requestForward("", 9090));
+    session.clientSent();
+    session.serverSends(Payload().byte(81));
+    for (std::uint32_t i = 0; i < 2; ++i)
+        CHECK(session.serverSends(Payload().byte(90).string("forwarded-tcpip").u32(40 + i).u32(1000).u32(400).string("").u32(9090)
+                                      .string("h").u32(1)).type == Type::Incoming);
+    session.serverSends(Payload().byte(90).string("forwarded-tcpip").u32(42).u32(1000).u32(400).string("").u32(9090).string("h").u32(1));
+    CHECK(session.clientSent() == Payload().byte(92).u32(42).u32(4).string("").string("").bytes);
+    CHECK_EQ(session.channels.openSession(), -1);
+    // A maximum of 16 ports.
+    Session many;
+    for (int i = 0; i < 16; ++i) {
+        CHECK(many.channels.requestForward("", std::uint16_t(1000 + i)));
+        many.clientSent();
+        many.serverSends(Payload().byte(81));
+    }
+    CHECK(!many.channels.requestForward("", 2000));
+}
+
+TEST(agentChannel)
+{
+    Session session;
+    const std::uint32_t id = session.open();
+    // Not before the server accepted the request.
+    session.serverSends(Payload().byte(90).string("auth-agent@openssh.com").u32(50).u32(1000).u32(400));
+    CHECK(session.clientSent() == Payload().byte(92).u32(50).u32(1).string("").string("").bytes);
+    CHECK(session.channels.requestAgent(id));
+    CHECK(session.clientSent() == Payload().byte(98).u32(kRemote).string("auth-agent-req@openssh.com").byte(1).bytes);
+    const Seen ok = session.serverSends(Payload().byte(99).u32(id));
+    CHECK(ok.type == Type::RequestOk && ok.request == ChannelRequest::Agent);
+    const Seen incoming = session.serverSends(Payload().byte(90).string("auth-agent@openssh.com").u32(51).u32(1000).u32(400));
+    CHECK(incoming.type == Type::Incoming && incoming.request == ChannelRequest::Agent && incoming.channel == 1);
+    CHECK(session.channels.accept(1));
+    CHECK(session.clientSent() == Payload().byte(91).u32(51).u32(1).u32(2 * 1024 * 1024).u32(32768).bytes);
+    // A refused request permits no channel.
+    Session refused;
+    const std::uint32_t other = refused.open();
+    CHECK(refused.channels.requestAgent(other));
+    refused.clientSent();
+    CHECK(refused.serverSends(Payload().byte(100).u32(other)).type == Type::RequestFailed);
+    refused.serverSends(Payload().byte(90).string("auth-agent@openssh.com").u32(52).u32(1000).u32(400));
+    CHECK(refused.clientSent() == Payload().byte(92).u32(52).u32(1).string("").string("").bytes);
+}
+
+// A connection inside a channel: the inner transport does its key exchange with a second fake server, and the test
+// carries the bytes through the channel of the outer connection.
+TEST(tunnel)
+{
+    Session session;
+    const std::uint32_t id = session.open(1 << 20, 32768);
+    sshx_test::FakeServer inner;
+    std::vector<sshx::Event::Type> innerEvents;
+    ByteVector innerPacket;
+    sshx::Tunnel* self = nullptr;
+    sshx::Tunnel tunnel(session.channels, id, [&](const sshx::Event& event) {
+        innerEvents.push_back(event.type);
+        if (event.type == sshx::Event::Type::HostKey)
+            self->transport().acceptHostKey();
+        if (event.type == sshx::Event::Type::Packet)
+            innerPacket.assign(event.data.data, event.data.data + event.data.size);
+    });
+    self = &tunnel;
+    bool sawClose = false;
+    const auto carry = [&] {
+        for (int round = 0; round < 100; ++round) {
+            bool moved = false;
+            tunnel.flush();
+            for (;;) {
+                const ByteVector packet = session.clientSent();
+                if (packet.empty())
+                    break;
+                moved = true;
+                if (packet[0] == 97) {
+                    sawClose = true;
+                    continue;
+                }
+                CHECK(packet[0] == 94 && packet.size() > 9);
+                inner.receive(packet.data() + 9, packet.size() - 9);
+            }
+            if (!inner.out.empty()) {
+                const ByteVector bytes = std::move(inner.out);
+                inner.out.clear();
+                for (std::size_t at = 0; at < bytes.size(); at += 1000) {
+                    const std::size_t count = std::min<std::size_t>(1000, bytes.size() - at);
+                    const Seen data = session.serverSends(Payload().byte(94).u32(id).string(
+                        std::string(bytes.begin() + std::ptrdiff_t(at), bytes.begin() + std::ptrdiff_t(at + count))));
+                    CHECK(data.type == Type::Data);
+                    tunnel.receive({data.data.data(), data.data.size()});
+                }
+                moved = true;
+            }
+            if (!moved)
+                break;
+        }
+    };
+    carry();
+    CHECK(tunnel.transport().ready());
+    CHECK(std::find(innerEvents.begin(), innerEvents.end(), sshx::Event::Type::HostKey) != innerEvents.end());
+    CHECK(std::find(innerEvents.begin(), innerEvents.end(), sshx::Event::Type::Ready) != innerEvents.end());
+    CHECK(tunnel.transport().sessionId().size == 32);
+
+    // One packet in each direction.
+    const ByteVector toServer = Payload().byte(200).string("to the inner server").bytes;
+    CHECK(tunnel.transport().send({toServer.data(), toServer.size()}));
+    carry();
+    CHECK(!inner.received.empty() && inner.received.back() == toServer);
+    const ByteVector toClient = Payload().byte(201).string(std::string(5000, 'z')).bytes;
+    inner.send(toClient);
+    carry();
+    CHECK(innerPacket == toClient);
+
+    // The end of the inner connection closes the channel.
+    tunnel.transport().disconnect(sshx::Disconnect::ByApplication, "done");
+    carry();
+    CHECK(sawClose);
+
+    // The end of the channel gives the handler one Failed event.
+    Session second;
+    const std::uint32_t other = second.open();
+    std::vector<sshx::Event::Type> events;
+    sshx::Tunnel lostTunnel(second.channels, other, [&](const sshx::Event& event) { events.push_back(event.type); });
+    lostTunnel.lost("the channel closed");
+    lostTunnel.lost("the channel closed");
+    CHECK(events.size() == 1 && events[0] == sshx::Event::Type::Failed);
 }
 
 TEST(badMessagesEndTheConnection)
