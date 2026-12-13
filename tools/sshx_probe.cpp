@@ -1,17 +1,25 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
-// sshx_probe [--cipher NAMES] [--hostkey NAMES] HOST [PORT] [USER]: the interoperability check of the transport. It connects, runs the key exchange,
-// prints the algorithms and the fingerprint of the host key, asks for the service ssh-userauth, and asks for the
-// authentication methods of USER with the method "none". Exit code 0 when each step passed. It accepts each host key:
-// it is a test tool. It runs no second key exchange: OpenSSH refuses one before the authentication.
+// sshx_probe [--cipher NAMES] [--hostkey NAMES] [--kex NAMES] [--known-hosts FILE] HOST [PORT] [USER]: the
+// interoperability check of the transport. It connects, runs the key exchange, prints the algorithms and the
+// fingerprint of the host key, asks for the service ssh-userauth, and asks for the authentication methods of USER
+// with the method "none". Exit code 0 when each step passed. Without --known-hosts it accepts each host key: it is a
+// test tool. With --known-hosts it offers the algorithms that the file gives for the host, prints the status of the
+// host key or of the host certificate, and accepts only a known one. It runs no second key exchange: OpenSSH
+// refuses one before the authentication.
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
+#include <fstream>
+#include <sstream>
 #include <string>
 
 #include "base/encoding.hpp"
 #include "hash/digests.hpp"
 #include "net/connect.hpp"
+#include "sshx/host_key.hpp"
+#include "sshx/known_hosts.hpp"
 #include "sshx/net_transport.hpp"
 
 namespace {
@@ -33,17 +41,36 @@ std::string fingerprint(sshx::Bytes blob)
 int main(int argc, char** argv)
 {
     sshx::TransportConfig config;
-    while (argc > 3 && (std::string(argv[1]) == "--cipher" || std::string(argv[1]) == "--hostkey")) {
-        (std::string(argv[1]) == "--cipher" ? config.ciphers : config.hostKeyAlgorithms) = argv[2];
-        argv += 2;
-        argc -= 2;
+    sshx::KnownHosts known;
+    bool useKnown = false;
+    for (; argc > 3 && argv[1][0] == '-'; argv += 2, argc -= 2) {
+        const std::string option = argv[1];
+        if (option == "--cipher") {
+            config.ciphers = argv[2];
+        } else if (option == "--hostkey") {
+            config.hostKeyAlgorithms = argv[2];
+        } else if (option == "--kex") {
+            config.kexAlgorithms = argv[2];
+        } else if (option == "--known-hosts") {
+            std::ifstream file(argv[2]);
+            std::stringstream text;
+            text << file.rdbuf();
+            known.add(text.str());
+            useKnown = true;
+        } else {
+            break;
+        }
     }
-    if (argc < 2) {
-        std::fprintf(stderr, "usage: %s [--cipher NAMES] [--hostkey NAMES] HOST [PORT] [USER]\n", argv[0]);
+    if (argc < 2 || argv[1][0] == '-') {
+        std::fprintf(stderr, "usage: %s [--cipher NAMES] [--hostkey NAMES] [--kex NAMES] [--known-hosts FILE] HOST [PORT] [USER]\n",
+                     argv[0]);
         return 2;
     }
     const std::string host = argv[1], user = argc > 3 ? argv[3] : "nobody";
     const std::uint16_t port = std::uint16_t(argc > 2 ? std::atoi(argv[2]) : 22);
+    const std::string knownAlgorithms = known.algorithms(host, port);
+    if (useKnown && config.hostKeyAlgorithms.empty())
+        config.hostKeyAlgorithms = knownAlgorithms;
 
     sockaddr_storage address;
     socklen_t length = 0;
@@ -61,6 +88,21 @@ int main(int argc, char** argv)
         switch (event.type) {
             case sshx::Event::Type::HostKey:
                 std::printf("host key: %.*s %s\n", int(event.text.size()), event.text.data(), fingerprint(event.data).c_str());
+                if (useKnown) {
+                    static const char* const kNames[] = {"known", "unknown", "changed", "revoked", "bad certificate"};
+                    std::string reason;
+                    const bool certificate = sshx::isCertificateType(event.text);
+                    const sshx::HostKeyStatus status =
+                        certificate ? known.checkCertificate(host, port, event.data, std::uint64_t(std::time(nullptr)), &reason)
+                                    : known.check(host, port, event.data);
+                    std::printf("%s: %s%s%s\n", certificate ? "host certificate" : "known hosts", kNames[int(status)],
+                                reason.empty() ? "" : ": ", reason.c_str());
+                    if (status != sshx::HostKeyStatus::Known) {
+                        transport.rejectHostKey();
+                        step = Step::Failed;
+                        break;
+                    }
+                }
                 transport.acceptHostKey();
                 break;
             case sshx::Event::Type::Ready: {

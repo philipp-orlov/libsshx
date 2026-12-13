@@ -2,13 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // fuzz_known_hosts: the known_hosts reader. The first byte gives the port; the bytes to the first zero byte are the
-// host; the other bytes are the text of the file. The fuzzer asks for the status of one fixed key.
+// host; the other bytes are the text of the file. The fuzzer asks for the status of one fixed key. It also gives the
+// text as a certificate to the certificate reader and to checkCertificate.
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 
+#include "sshx/host_key.hpp"
 #include "sshx/known_hosts.hpp"
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size)
@@ -28,6 +30,19 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     const sshx::HostKeyStatus status = hosts.check(host, port, {kKey, sizeof kKey});
     const std::string algorithms = hosts.algorithms(host, port);
     hosts.isAuthority(host, port, {kKey, sizeof kKey});
+    const sshx::Bytes blob{data + at, size - at};
+    sshx::Certificate certificate;
+    if (sshx::readCertificate(blob, certificate)) {
+        std::uint8_t plain[4096];
+        sshx::certificateKeyBlob(certificate, plain, sizeof plain);
+        sshx::verifyCertificate(certificate);
+    }
+    // No authority line can make a certificate with a bad signature known.
+    if (hosts.checkCertificate(host, port, blob, data[0]) == sshx::HostKeyStatus::Known)
+        std::abort();
+    static const std::uint8_t kSignature[] = {0, 0, 0, 11, 's', 's', 'h', '-', 'e', 'd', '2', '5', '5', '1', '9', 0, 0, 0, 1, 0};
+    if (sshx::verifySignature("ssh-ed25519-cert-v01@openssh.com", blob, {kSignature, sizeof kSignature}, {kKey, sizeof kKey}))
+        std::abort();
     // A known key is in a line of the host, so the host has algorithms.
     if (status == sshx::HostKeyStatus::Known && algorithms.empty())
         std::abort();

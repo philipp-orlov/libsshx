@@ -18,6 +18,7 @@
 #include "crypt/chacha.hpp"
 #include "crypt/ed25519.hpp"
 #include "crypt/random.hpp"
+#include "crypt/mlkem.hpp"
 #include "crypt/x25519.hpp"
 #include "hash/digests.hpp"
 #include "sshx/transport.hpp"
@@ -42,8 +43,68 @@ struct ServerOptions
     bool lowOrderPoint = false;        ///< send the all-zero point as the public value of the server
     bool secondKexInit = false;        ///< send KEXINIT again in place of KEX_ECDH_REPLY
     bool otherHostKeyOnRekey = false;  ///< sign the second key exchange with another host key
+    bool certificate = false;          ///< the host key is in a certificate; set hostKeyNames to the certificate name
+    bool shortHybridReply = false;     ///< mlkem768x25519-sha256: a reply with one byte less
     void (*random)(void*, std::size_t) = crypto::randomBytes;
 };
+
+/// What a test certificate has. The default is a good host certificate for each host and each time.
+struct CertificateOptions
+{
+    std::uint32_t type = 2;  ///< 2: a host certificate
+    std::vector<std::string> principals;
+    std::uint64_t validAfter = 0, validBefore = ~std::uint64_t(0);
+    std::string criticalOption;  ///< the name of one critical option
+    bool badSignature = false;
+};
+
+inline ByteVector ed25519Blob(const std::uint8_t* publicKey)
+{
+    std::uint8_t buffer[64];
+    sshx::Writer writer(buffer, sizeof buffer);
+    writer.string("ssh-ed25519");
+    writer.string(publicKey, 32);
+    return ByteVector(buffer, buffer + writer.size());
+}
+
+/// An OpenSSH certificate for the Ed25519 key `publicKey`, with the signature of `authority`.
+inline ByteVector makeCertificate(const std::uint8_t* publicKey, const crypto::Ed25519Key& authority,
+                                  const CertificateOptions& options = {})
+{
+    std::uint8_t buffer[2048], inner[512];
+    sshx::Writer writer(buffer, sizeof buffer);
+    writer.string("ssh-ed25519-cert-v01@openssh.com");
+    writer.string("a nonce of the test certificate.");
+    writer.string(publicKey, 32);
+    writer.u64(7);  // the serial number
+    writer.u32(options.type);
+    writer.string("test certificate");
+    sshx::Writer names(inner, sizeof inner);
+    for (const std::string& name : options.principals)
+        names.string(name);
+    writer.string(inner, names.size());
+    writer.u64(options.validAfter);
+    writer.u64(options.validBefore);
+    sshx::Writer critical(inner, sizeof inner);
+    if (!options.criticalOption.empty()) {
+        critical.string(options.criticalOption);
+        critical.string("");
+    }
+    writer.string(inner, critical.size());
+    writer.string("");  // extensions
+    writer.string("");  // reserved
+    const ByteVector authorityBlob = ed25519Blob(authority.publicKey());
+    writer.string(authorityBlob.data(), authorityBlob.size());
+    std::uint8_t signature[64];
+    authority.sign(signature, buffer, writer.size());
+    if (options.badSignature)
+        signature[20] ^= 1;
+    sshx::Writer signatureBlob(inner, sizeof inner);
+    signatureBlob.string("ssh-ed25519");
+    signatureBlob.string(signature, sizeof signature);
+    writer.string(inner, signatureBlob.size());
+    return ByteVector(buffer, buffer + writer.size());
+}
 
 class FakeServer
 {
@@ -67,14 +128,22 @@ public:
     unsigned keyExchanges = 0;
     bool failed = false;  ///< the bytes of the client were not a good packet
 
-    /// The public key blob of the host key.
+    /// The public key blob of the host key, or the certificate with it.
     ByteVector hostKeyBlob() const
     {
-        std::uint8_t buffer[64];
-        sshx::Writer writer(buffer, sizeof buffer);
-        writer.string("ssh-ed25519");
-        writer.string(hostKey_->publicKey(), 32);
-        return ByteVector(buffer, buffer + writer.size());
+        if (options_.certificate)
+            return makeCertificate(hostKey_->publicKey(), authority(), certificateOptions);
+        return ed25519Blob(hostKey_->publicKey());
+    }
+
+    CertificateOptions certificateOptions;  ///< for ServerOptions::certificate; set it before the first pump
+
+    /// The key that signs the certificate.
+    static crypto::Ed25519Key authority()
+    {
+        std::uint8_t seed[32];
+        std::memset(seed, 0x44, sizeof seed);
+        return crypto::Ed25519Key(seed);
     }
 
     void receive(const std::uint8_t* data, std::size_t size)
@@ -264,22 +333,42 @@ private:
                     sendKexInit();
                     break;
                 }
+                // The hybrid key exchange when it is the first name of the client that the server has.
+                const bool hybrid = sshx::chooseName(clientKexNames, options_.kexNames) == "mlkem768x25519-sha256";
                 sshx::Reader reader(payload.data() + 1, payload.size() - 1);
-                const sshx::Bytes clientPublic = reader.string();
-                if (!reader.done() || clientPublic.size != 32) {
+                const sshx::Bytes clientInit = reader.string();
+                if (!reader.done() || clientInit.size != (hybrid ? crypto::kMlkem768PublicBytes + 32 : 32)) {
                     failed = true;
                     break;
                 }
+                const sshx::Bytes clientPublic{clientInit.data + clientInit.size - 32, 32};
                 std::uint8_t ephemeral[32], serverPublic[32], shared[32], h[32], signature[64];
                 options_.random(ephemeral, sizeof ephemeral);
                 crypto::x25519Public(serverPublic, ephemeral);
                 crypto::x25519(shared, ephemeral, clientPublic.data);
                 if (options_.lowOrderPoint)
                     std::memset(serverPublic, 0, sizeof serverPublic);
-                std::uint8_t mpint[40];
-                sshx::Writer k(mpint, sizeof mpint);
-                k.mpint(shared, 32);
-                const ByteVector kBytes(mpint, mpint + k.size());
+                std::uint8_t encoded[40];
+                sshx::Writer k(encoded, sizeof encoded);
+                ByteVector reply;  // the ML-KEM ciphertext in the hybrid key exchange, then the X25519 value
+                if (hybrid) {
+                    std::uint8_t message[32], quantum[32], both[32];
+                    options_.random(message, sizeof message);
+                    reply.resize(crypto::kMlkem768CipherBytes);
+                    if (!crypto::mlkem768EncapsulateWith(reply.data(), quantum, clientInit.data, message)) {
+                        failed = true;
+                        break;
+                    }
+                    hash::Sha256 combine;
+                    combine.update(quantum, sizeof quantum);
+                    combine.update(shared, sizeof shared);
+                    combine.finish(both);
+                    k.string(both, sizeof both);
+                } else {
+                    k.mpint(shared, 32);
+                }
+                reply.insert(reply.end(), serverPublic, serverPublic + 32);
+                const ByteVector kBytes(encoded, encoded + k.size());
 
                 if (keyExchanges > 0 && options_.otherHostKeyOnRekey) {
                     std::uint8_t seed[32];
@@ -293,8 +382,8 @@ private:
                 hashString(digest, clientKexInit_.data(), clientKexInit_.size());
                 hashString(digest, kexInit_.data(), kexInit_.size());
                 hashString(digest, blob.data(), blob.size());
-                hashString(digest, clientPublic.data, 32);
-                hashString(digest, serverPublic, 32);
+                hashString(digest, clientInit.data, clientInit.size);
+                hashString(digest, reply.data(), reply.size());
                 digest.update(kBytes.data(), kBytes.size());
                 digest.finish(h);
                 hostKey_->sign(signature, h, 32);
@@ -303,14 +392,14 @@ private:
                 if (sessionId.empty())
                     sessionId.assign(h, h + 32);
 
-                std::uint8_t buffer[512], signatureBlob[128];
+                std::uint8_t buffer[4096], signatureBlob[128];
                 sshx::Writer sig(signatureBlob, sizeof signatureBlob);
                 sig.string("ssh-ed25519");
                 sig.string(signature, 64);
                 sshx::Writer writer(buffer, sizeof buffer);
                 writer.byte(sshx::kMsgKexEcdhReply);
                 writer.string(blob.data(), blob.size());
-                writer.string(serverPublic, 32);
+                writer.string(reply.data(), reply.size() - (options_.shortHybridReply ? 1 : 0));
                 writer.string(sig.data(), sig.size());
                 send(ByteVector(buffer, buffer + writer.size()));
 

@@ -21,7 +21,8 @@ constexpr std::size_t kMaxBanner = 8192;   ///< the most bytes before and in the
 constexpr std::uint64_t kRekeyBytes = std::uint64_t(1) << 30;
 
 // The algorithms, the preferred one first.
-constexpr std::string_view kKexNames = "curve25519-sha256,curve25519-sha256@libssh.org";
+constexpr std::string_view kHybridKexName = "mlkem768x25519-sha256";
+constexpr std::string_view kKexNames = "mlkem768x25519-sha256,curve25519-sha256,curve25519-sha256@libssh.org";
 constexpr std::string_view kFirstKexExtra = ",ext-info-c,kex-strict-c-v00@openssh.com";
 constexpr std::string_view kStrictServer = "kex-strict-s-v00@openssh.com";
 constexpr std::string_view kChaChaName = "chacha20-poly1305@openssh.com";
@@ -54,8 +55,9 @@ void hashString(hash::Sha256& digest, const void* data, std::size_t size) noexce
 std::string_view firstName(std::string_view list) noexcept { return list.substr(0, list.find(',')); }
 
 /// Writes to `out` the names of `wanted` that `supported` has, in the sequence of `wanted`. With no such name, or
-/// with a list that has no space in `out`, it writes `supported`. Returns the size.
-std::size_t filterNames(char* out, std::size_t capacity, std::string_view wanted, std::string_view supported) noexcept
+/// with a list that has no space in `out`, it writes `fallback`. Returns the size.
+std::size_t filterNames(char* out, std::size_t capacity, std::string_view wanted, std::string_view supported,
+                        std::string_view fallback) noexcept
 {
     std::size_t size = 0;
     while (!wanted.empty()) {
@@ -76,8 +78,8 @@ std::size_t filterNames(char* out, std::size_t capacity, std::string_view wanted
         wanted.remove_prefix(comma + 1);
     }
     if (size == 0) {
-        std::memcpy(out, supported.data(), supported.size());
-        size = supported.size();
+        std::memcpy(out, fallback.data(), fallback.size());
+        size = fallback.size();
     }
     return size;
 }
@@ -99,8 +101,16 @@ Transport::Transport(const TransportConfig& config)
         std::memcpy(ciphers + size, kGcmNames.data(), kGcmNames.size());
         size += kGcmNames.size();
     }
-    cipherNamesSize_ = filterNames(cipherNames_, sizeof cipherNames_, config_.ciphers, {ciphers, size});
-    hostKeyNamesSize_ = filterNames(hostKeyNames_, sizeof hostKeyNames_, config_.hostKeyAlgorithms, kHostKeyAlgorithms);
+    cipherNamesSize_ = filterNames(cipherNames_, sizeof cipherNames_, config_.ciphers, {ciphers, size}, {ciphers, size});
+    kexNamesSize_ = filterNames(kexNames_, sizeof kexNames_, config_.kexAlgorithms, kKexNames, kKexNames);
+    // The names of the owner can have certificate algorithms. With no name the offer has none.
+    char supported[512];
+    Writer all(reinterpret_cast<std::uint8_t*>(supported), sizeof supported);
+    all.raw(kHostCertificateAlgorithms.data(), kHostCertificateAlgorithms.size());
+    all.byte(',');
+    all.raw(kHostKeyAlgorithms.data(), kHostKeyAlgorithms.size());
+    hostKeyNamesSize_ = filterNames(hostKeyNames_, sizeof hostKeyNames_, config_.hostKeyAlgorithms, {supported, all.size()},
+                                    kHostKeyAlgorithms);
     sendKexInit();
     kex_ = Kex::SentInit;
 }
@@ -108,8 +118,9 @@ Transport::Transport(const TransportConfig& config)
 Transport::~Transport()
 {
     crypto::secureClear(ephemeralPrivate_, sizeof ephemeralPrivate_);
+    crypto::secureClear(mlkemSecret_, sizeof mlkemSecret_);
     crypto::secureClear(exchangeHash_, sizeof exchangeHash_);
-    crypto::secureClear(sharedMpint_, sizeof sharedMpint_);
+    crypto::secureClear(sharedSecret_, sizeof sharedSecret_);
     crypto::secureClear(newSendKey_, sizeof newSendKey_);
     crypto::secureClear(newReceiveKey_, sizeof newReceiveKey_);
     crypto::secureClear(sendCipher_.nonce, sizeof sendCipher_.nonce);
@@ -366,8 +377,8 @@ void Transport::sendKexInit() noexcept
     Writer writer(kexInit_, sizeof kexInit_);
     writer.byte(kMsgKexInit);
     writer.raw(cookie, sizeof cookie);
-    writer.u32(std::uint32_t(kKexNames.size() + extra.size()));
-    writer.raw(kKexNames.data(), kKexNames.size());
+    writer.u32(std::uint32_t(kexNamesSize_ + extra.size()));
+    writer.raw(kexNames_, kexNamesSize_);
     writer.raw(extra.data(), extra.size());
     const std::string_view ciphers(cipherNames_, cipherNamesSize_);
     writer.string(offeredHostKeys());
@@ -418,7 +429,8 @@ bool Transport::onKexInit(Bytes payload, Event& event) noexcept
     anyPacketReceived_ = true;
 
     const std::string_view ourHostKeys = offeredHostKeys(), ourCiphers(cipherNames_, cipherNamesSize_);
-    kexName_ = chooseName(kKexNames, kex);
+    const std::string_view ourKex(kexNames_, kexNamesSize_);
+    kexName_ = chooseName(ourKex, kex);
     hostKeyName_ = chooseName(ourHostKeys, hostKey);
     cipherName_ = chooseName(ourCiphers, cipherOut);
     cipherInName_ = chooseName(ourCiphers, cipherIn);
@@ -443,14 +455,29 @@ bool Transport::onKexInit(Bytes payload, Event& event) noexcept
     hashString(exchange_, kexInit_, kexInitSize_);
     hashString(exchange_, payload.data, payload.size);
 
-    ignoreNextKex_ = guessFollows && (firstName(kex) != firstName(kKexNames) || firstName(hostKey) != firstName(ourHostKeys));
+    ignoreNextKex_ = guessFollows && (firstName(kex) != firstName(ourKex) || firstName(hostKey) != firstName(ourHostKeys));
 
     random(ephemeralPrivate_, sizeof ephemeralPrivate_);
     crypto::x25519Public(ephemeralPublic_, ephemeralPrivate_);
-    std::uint8_t message[1 + 4 + 32];
+    std::uint8_t message[1 + 4 + crypto::kMlkem768PublicBytes + 32];
     Writer writer(message, sizeof message);
-    writer.byte(kMsgKexEcdhInit);
-    writer.string(ephemeralPublic_, sizeof ephemeralPublic_);
+    writer.byte(kMsgKexEcdhInit);  // KEX_HYBRID_INIT has the same number
+    if (kexName_ == kHybridKexName) {
+        // C_INIT: the ML-KEM public key of this key exchange, then the X25519 value.
+        std::uint8_t seed[crypto::kMlkemSeedBytes], publicKey[crypto::kMlkem768PublicBytes];
+        random(seed, sizeof seed);
+        const bool made = crypto::mlkem768KeyFromSeed(publicKey, mlkemSecret_, seed);
+        crypto::secureClear(seed, sizeof seed);
+        if (!made) {
+            event = fail(Disconnect::KeyExchangeFailed, "cannot make the ML-KEM key");
+            return true;
+        }
+        writer.u32(std::uint32_t(sizeof publicKey + sizeof ephemeralPublic_));
+        writer.raw(publicKey, sizeof publicKey);
+        writer.raw(ephemeralPublic_, sizeof ephemeralPublic_);
+    } else {
+        writer.string(ephemeralPublic_, sizeof ephemeralPublic_);
+    }
     if (!writePacket(writer.bytes(), {}))
         outputOverflow_ = true;
     kex_ = Kex::WaitReply;
@@ -463,29 +490,52 @@ bool Transport::onKexReply(Bytes payload, Event& event) noexcept
         event = fail(Disconnect::ProtocolError, "KEX_ECDH_REPLY with no key exchange");
         return true;
     }
+    // The reply of the server: its X25519 value, and before it the ML-KEM ciphertext in the hybrid key exchange
+    // (draft-ietf-sshm-mlkem-hybrid-kex).
+    const bool hybrid = kexName_ == kHybridKexName;
     Reader reader(payload.data + 1, payload.size - 1);
-    const Bytes hostKey = reader.string(), serverPublic = reader.string(), signature = reader.string();
-    if (!reader.done() || serverPublic.size != 32) {
+    const Bytes hostKey = reader.string(), reply = reader.string(), signature = reader.string();
+    if (!reader.done() || reply.size != (hybrid ? crypto::kMlkem768CipherBytes + 32 : 32)) {
         event = fail(Disconnect::ProtocolError, "bad KEX_ECDH_REPLY");
         return true;
     }
     std::uint8_t shared[32];
-    const bool sharedOk = crypto::x25519(shared, ephemeralPrivate_, serverPublic.data);
+    bool sharedOk = crypto::x25519(shared, ephemeralPrivate_, reply.data + reply.size - 32);
     crypto::secureClear(ephemeralPrivate_, sizeof ephemeralPrivate_);
+    Writer k(sharedSecret_, sizeof sharedSecret_);
+    hashString(exchange_, hostKey.data, hostKey.size);
+    if (hybrid) {
+        // K is SHA-256 of the ML-KEM secret and the X25519 secret, in the string form.
+        std::uint8_t quantum[crypto::kMlkemSharedBytes], both[32];
+        sharedOk = crypto::mlkem768Decapsulate(quantum, mlkemSecret_, reply.data) && sharedOk;
+        hash::Sha256 combine;
+        combine.update(quantum, sizeof quantum);
+        combine.update(shared, sizeof shared);
+        combine.finish(both);
+        k.string(both, sizeof both);
+        // C_INIT again for the hash: the secret key has a copy of the public key.
+        std::uint8_t length[4];
+        storeBe32(length, std::uint32_t(crypto::kMlkem768PublicBytes + sizeof ephemeralPublic_));
+        exchange_.update(length, sizeof length);
+        exchange_.update(mlkemSecret_ + crypto::kMlkem768SecretBytes - 64 - crypto::kMlkem768PublicBytes, crypto::kMlkem768PublicBytes);
+        exchange_.update(ephemeralPublic_, sizeof ephemeralPublic_);
+        crypto::secureClear(quantum, sizeof quantum);
+        crypto::secureClear(both, sizeof both);
+        crypto::secureClear(&combine, sizeof combine);
+        crypto::secureClear(mlkemSecret_, sizeof mlkemSecret_);
+    } else {
+        // K is the 32 bytes read as a big-endian number, in the mpint form (RFC 8731, section 3.1).
+        k.mpint(shared, sizeof shared);
+        hashString(exchange_, ephemeralPublic_, sizeof ephemeralPublic_);
+    }
+    sharedSecretSize_ = k.size();
+    crypto::secureClear(shared, sizeof shared);
     if (!sharedOk) {
         event = fail(Disconnect::KeyExchangeFailed, "the shared secret is zero");
         return true;
     }
-    // K is the 32 bytes read as a big-endian number, in the mpint form (RFC 8731, section 3.1).
-    Writer k(sharedMpint_, sizeof sharedMpint_);
-    k.mpint(shared, sizeof shared);
-    sharedMpintSize_ = k.size();
-    crypto::secureClear(shared, sizeof shared);
-
-    hashString(exchange_, hostKey.data, hostKey.size);
-    hashString(exchange_, ephemeralPublic_, sizeof ephemeralPublic_);
-    hashString(exchange_, serverPublic.data, serverPublic.size);
-    exchange_.update(sharedMpint_, sharedMpintSize_);
+    hashString(exchange_, reply.data, reply.size);
+    exchange_.update(sharedSecret_, sharedSecretSize_);
     exchange_.finish(exchangeHash_);
 
     // The host key signs the exchange hash.
@@ -531,13 +581,13 @@ void Transport::rejectHostKey() noexcept
 void Transport::deriveKey(std::uint8_t* out, char letter) noexcept
 {
     hash::Sha256 first;
-    first.update(sharedMpint_, sharedMpintSize_);
+    first.update(sharedSecret_, sharedSecretSize_);
     first.update(exchangeHash_, sizeof exchangeHash_);
     first.update(&letter, 1);
     first.update(sessionId_, sizeof sessionId_);
     first.finish(out);
     hash::Sha256 second;
-    second.update(sharedMpint_, sharedMpintSize_);
+    second.update(sharedSecret_, sharedSecretSize_);
     second.update(exchangeHash_, sizeof exchangeHash_);
     second.update(out, 32);
     second.finish(out + 32);
@@ -578,7 +628,7 @@ bool Transport::onNewKeys(Bytes payload, Event& event) noexcept
     receiveCipher_.set(cipherInName_, newReceiveKey_, newReceiveIv_);
     crypto::secureClear(newReceiveKey_, sizeof newReceiveKey_);
     crypto::secureClear(exchangeHash_, sizeof exchangeHash_);
-    crypto::secureClear(sharedMpint_, sizeof sharedMpint_);
+    crypto::secureClear(sharedSecret_, sizeof sharedSecret_);
     if (strict_)
         receiveSequence_ = 0;
     receivedBytes_ = 0;

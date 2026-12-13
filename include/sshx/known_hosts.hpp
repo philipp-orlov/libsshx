@@ -21,6 +21,7 @@ enum class HostKeyStatus
     Unknown,  ///< no line of the host has a key of this type
     Changed,  ///< the host has another key of this type: refuse the connection
     Revoked,  ///< a @revoked line has this key: refuse the connection
+    BadCertificate,  ///< checkCertificate: the certificate is not good for the host: refuse the connection
 };
 
 class KnownHosts
@@ -43,6 +44,14 @@ public:
     /// Whether a @cert-authority line of the host has the key `keyBlob`.
     bool isAuthority(std::string_view host, std::uint16_t port, Bytes keyBlob) const;
 
+    /// The status of a host certificate (a host key blob with a certificate type). Known: a @cert-authority line of
+    /// the host has the authority, the signature of the authority is good, the certificate is a host certificate
+    /// with no critical option, `now` (seconds since 1970) is in its time, and its principals have the host (a
+    /// principal can have * and ?; no principals: each host). Revoked: a @revoked line has the certificate, its
+    /// key or its authority. BadCertificate: each other case; `reason` then gets the cause.
+    HostKeyStatus checkCertificate(std::string_view host, std::uint16_t port, Bytes certificate, std::uint64_t now,
+                                   std::string* reason = nullptr) const;
+
 private:
     enum class Marker { None, Revoked, Authority };
     struct Entry
@@ -52,6 +61,7 @@ private:
         std::string blob;
     };
     bool matches(const Entry& entry, const std::string& name) const;
+    static std::string orderedNames(const std::string& found);
     template <class Visit>
     void each(const std::string& name, Visit visit) const;
 

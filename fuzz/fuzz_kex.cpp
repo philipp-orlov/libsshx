@@ -5,7 +5,8 @@
 // that many bytes. Each item becomes the payload of one packet with a good frame (length, padding), not encrypted,
 // so the fuzzer works on the fields of the messages and not on the frame. An item that starts with the byte 0xff
 // takes its payload from the fake server instead: the good KEXINIT, then the good reply. The fuzzer can so put its
-// own packets before, between and after the good ones.
+// own packets before, between and after the good ones. The last byte of the input chooses the key exchange of the
+// fake server: curve25519-sha256 or mlkem768x25519-sha256.
 #include "../tests/fake_server.hpp"
 #include "fuzz_common.hpp"
 
@@ -38,6 +39,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     // The fake server gets the real bytes of the client, so its packets fit this key exchange.
     sshx_test::ServerOptions options;
     options.random = sshx_fuzz::repeatable;
+    if (size && (data[size - 1] & 1))  // the last byte of the input chooses the hybrid key exchange
+        options.kexNames = "mlkem768x25519-sha256,kex-strict-s-v00@openssh.com";
     sshx_test::FakeServer server(options);
     const sshx_test::ByteVector hello = std::move(server.out);  // the version line and KEXINIT
     server.out.clear();

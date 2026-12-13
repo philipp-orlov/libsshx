@@ -209,7 +209,21 @@ std::string KnownHosts::algorithms(std::string_view host, std::uint16_t port) co
     each(fileName(host, port), visit);
     if (found.empty() && port != 22)
         each(fileName(host, 22), visit);
-    // The sequence of the library, not of the file.
+    // With an authority for the host: the certificate algorithms first. The host can also show a plain key, so
+    // with no known key the list has each plain algorithm.
+    bool authority = false;
+    const auto mark = [&](const Entry& entry) { authority = authority || entry.marker == Marker::Authority; };
+    each(fileName(host, port), mark);
+    if (port != 22)
+        each(fileName(host, 22), mark);
+    if (authority)
+        return std::string(kHostCertificateAlgorithms) + "," + (found.empty() ? std::string(kHostKeyAlgorithms) : orderedNames(found));
+    return orderedNames(found);
+}
+
+/// The names of `found` in the sequence of the library, not of the file.
+std::string KnownHosts::orderedNames(const std::string& found)
+{
     std::string out;
     std::string_view all = kHostKeyAlgorithms;
     while (!all.empty()) {
@@ -227,12 +241,64 @@ std::string KnownHosts::algorithms(std::string_view host, std::uint16_t port) co
 bool KnownHosts::isAuthority(std::string_view host, std::uint16_t port, Bytes keyBlob) const
 {
     bool authority = false, revoked = false;
-    each(fileName(host, port), [&](const Entry& entry) {
+    const auto visit = [&](const Entry& entry) {
         const bool same = sameBlob(entry.blob, keyBlob);
         authority = authority || (entry.marker == Marker::Authority && same);
         revoked = revoked || (entry.marker == Marker::Revoked && same);
-    });
+    };
+    each(fileName(host, port), visit);
+    if (port != 22)
+        each(fileName(host, 22), visit);
     return authority && !revoked;
+}
+
+HostKeyStatus KnownHosts::checkCertificate(std::string_view host, std::uint16_t port, Bytes certificate, std::uint64_t now,
+                                           std::string* reason) const
+{
+    const auto bad = [&](const char* text) {
+        if (reason)
+            *reason = text;
+        return HostKeyStatus::BadCertificate;
+    };
+    Certificate parts;
+    if (!readCertificate(certificate, parts))
+        return bad("the certificate is not correct");
+    if (parts.type != kHostCertificate)
+        return bad("the certificate is not a host certificate");
+    if (parts.criticalOptions.size != 0)
+        return bad("the certificate has a critical option");
+    if (now < parts.validAfter)
+        return bad("the certificate is not good yet");
+    if (now >= parts.validBefore)
+        return bad("the time of the certificate is over");
+    std::string name(host);
+    for (char& c : name)
+        c = lower(c);
+    Reader principals(parts.principals);
+    bool named = parts.principals.size == 0;
+    while (!named && principals.left() != 0 && principals.ok())
+        named = matchPattern(principals.string().text(), name);
+    if (!named || !principals.ok())
+        return bad("the certificate is not for this host");
+    if (!verifyCertificate(parts))
+        return bad("the signature of the authority is not good");
+
+    // A @revoked line with the certificate, the key in it, or the authority.
+    std::uint8_t plain[2048];
+    const Bytes key{plain, certificateKeyBlob(parts, plain, sizeof plain)};
+    bool revoked = false, authority = false;
+    const auto visit = [&](const Entry& entry) {
+        if (entry.marker == Marker::Revoked)
+            revoked = revoked || sameBlob(entry.blob, certificate) || sameBlob(entry.blob, key) || sameBlob(entry.blob, parts.authority);
+        else if (entry.marker == Marker::Authority)
+            authority = authority || sameBlob(entry.blob, parts.authority);
+    };
+    each(fileName(host, port), visit);
+    if (port != 22)
+        each(fileName(host, 22), visit);
+    if (revoked)
+        return HostKeyStatus::Revoked;
+    return authority ? HostKeyStatus::Known : bad("no @cert-authority line of the host has the authority of the certificate");
 }
 
 std::string knownHostsLine(std::string_view host, std::uint16_t port, Bytes keyBlob)

@@ -6,7 +6,9 @@
 #include <string>
 
 #include "base/encoding.hpp"
+#include "fake_server.hpp"
 #include "mini_test.hpp"
+#include "sshx/host_key.hpp"
 #include "sshx/known_hosts.hpp"
 
 using sshx::HostKeyStatus;
@@ -136,11 +138,109 @@ TEST(markers)
     CHECK(check(hosts, "alpha.example.com", 22, kEd2) == HostKeyStatus::Changed);
     // The key of a certificate authority is not a host key.
     CHECK(check(hosts, "alpha.example.com", 22, kRsa) == HostKeyStatus::Unknown);
-    CHECK_EQ(hosts.algorithms("alpha.example.com", 22), std::string("ssh-ed25519"));
+    // With an authority for the host: the certificate algorithms, then the algorithms of the known keys, or each
+    // plain algorithm when no key is known.
+    const std::string certificates(sshx::kHostCertificateAlgorithms);
+    CHECK_EQ(hosts.algorithms("alpha.example.com", 22), certificates + ",ssh-ed25519");
+    CHECK_EQ(hosts.algorithms("gamma.example.com", 22), certificates + "," + std::string(sshx::kHostKeyAlgorithms));
+    CHECK_EQ(hosts.algorithms("gamma.example.com", 2200), certificates + "," + std::string(sshx::kHostKeyAlgorithms));
+    CHECK_EQ(hosts.algorithms("alpha.example.org", 22), std::string());
     const std::string rsa = blobOf(kRsa), ed = blobOf(kEd1);
     CHECK(hosts.isAuthority("alpha.example.com", 22, {reinterpret_cast<const std::uint8_t*>(rsa.data()), rsa.size()}));
     CHECK(!hosts.isAuthority("alpha.example.org", 22, {reinterpret_cast<const std::uint8_t*>(rsa.data()), rsa.size()}));
     CHECK(!hosts.isAuthority("alpha.example.com", 22, {reinterpret_cast<const std::uint8_t*>(ed.data()), ed.size()}));
+}
+
+TEST(certificates)
+{
+    using sshx_test::ByteVector;
+    using sshx_test::CertificateOptions;
+    const crypto::Ed25519Key authority = sshx_test::FakeServer::authority();
+    std::uint8_t seed[32] = {1, 2, 3};
+    const crypto::Ed25519Key hostKey(seed);
+    const auto line = [](const ByteVector& blob) {
+        std::string text(base::base64Size(blob.size()), '\0');
+        base::base64Encode(blob.data(), blob.size(), text.data());
+        return "ssh-ed25519 " + text + "\n";
+    };
+    const std::string authorityLine = line(sshx_test::ed25519Blob(authority.publicKey()));
+    const std::string hostLine = line(sshx_test::ed25519Blob(hostKey.publicKey()));
+    KnownHosts hosts;
+    hosts.add("@cert-authority *.example.com,10.0.0.* " + authorityLine);
+    std::string reason;
+    const auto status = [&](const KnownHosts& known, const char* host, std::uint16_t port, const CertificateOptions& options,
+                            std::uint64_t now = 1500) {
+        const ByteVector certificate = sshx_test::makeCertificate(hostKey.publicKey(), authority, options);
+        reason.clear();
+        return known.checkCertificate(host, port, {certificate.data(), certificate.size()}, now, &reason);
+    };
+
+    CertificateOptions options;
+    CHECK(status(hosts, "alpha.example.com", 22, options) == HostKeyStatus::Known);
+    CHECK(status(hosts, "Alpha.Example.com", 2222, options) == HostKeyStatus::Known);  // the line of the plain host
+    CHECK(status(hosts, "alpha.example.org", 22, options) == HostKeyStatus::BadCertificate);
+    CHECK_EQ(reason, std::string("no @cert-authority line of the host has the authority of the certificate"));
+
+    // The principals: the names of the hosts, with * and ?.
+    options.principals = {"beta.example.com", "alpha.example.com"};
+    CHECK(status(hosts, "alpha.example.com", 22, options) == HostKeyStatus::Known);
+    CHECK(status(hosts, "ALPHA.example.com", 22, options) == HostKeyStatus::Known);
+    CHECK(status(hosts, "gamma.example.com", 22, options) == HostKeyStatus::BadCertificate);
+    CHECK_EQ(reason, std::string("the certificate is not for this host"));
+    options.principals = {"*.example.com"};
+    CHECK(status(hosts, "gamma.example.com", 22, options) == HostKeyStatus::Known);
+    CHECK(status(hosts, "10.0.0.5", 22, options) == HostKeyStatus::BadCertificate);
+    options.principals.clear();
+
+    // The time: from validAfter to validBefore - 1.
+    options.validAfter = 1000;
+    options.validBefore = 2000;
+    CHECK(status(hosts, "alpha.example.com", 22, options, 999) == HostKeyStatus::BadCertificate);
+    CHECK_EQ(reason, std::string("the certificate is not good yet"));
+    CHECK(status(hosts, "alpha.example.com", 22, options, 1000) == HostKeyStatus::Known);
+    CHECK(status(hosts, "alpha.example.com", 22, options, 1999) == HostKeyStatus::Known);
+    CHECK(status(hosts, "alpha.example.com", 22, options, 2000) == HostKeyStatus::BadCertificate);
+    CHECK_EQ(reason, std::string("the time of the certificate is over"));
+    options = CertificateOptions();
+
+    options.type = 1;  // a user certificate
+    CHECK(status(hosts, "alpha.example.com", 22, options) == HostKeyStatus::BadCertificate);
+    CHECK_EQ(reason, std::string("the certificate is not a host certificate"));
+    options = CertificateOptions();
+    options.criticalOption = "force-command";
+    CHECK(status(hosts, "alpha.example.com", 22, options) == HostKeyStatus::BadCertificate);
+    CHECK_EQ(reason, std::string("the certificate has a critical option"));
+    options = CertificateOptions();
+    options.badSignature = true;
+    CHECK(status(hosts, "alpha.example.com", 22, options) == HostKeyStatus::BadCertificate);
+    CHECK_EQ(reason, std::string("the signature of the authority is not good"));
+    options = CertificateOptions();
+
+    // A certificate with one byte less or one byte more, and a plain key.
+    ByteVector certificate = sshx_test::makeCertificate(hostKey.publicKey(), authority, options);
+    CHECK(hosts.checkCertificate("alpha.example.com", 22, {certificate.data(), certificate.size() - 1}, 1500) == HostKeyStatus::BadCertificate);
+    certificate.push_back(0);
+    CHECK(hosts.checkCertificate("alpha.example.com", 22, {certificate.data(), certificate.size()}, 1500) == HostKeyStatus::BadCertificate);
+    const ByteVector plain = sshx_test::ed25519Blob(hostKey.publicKey());
+    CHECK(hosts.checkCertificate("alpha.example.com", 22, {plain.data(), plain.size()}, 1500, &reason) == HostKeyStatus::BadCertificate);
+    CHECK_EQ(reason, std::string("the certificate is not correct"));
+
+    // A certificate that its own key signed has no authority line.
+    const ByteVector self = sshx_test::makeCertificate(hostKey.publicKey(), hostKey, options);
+    CHECK(hosts.checkCertificate("alpha.example.com", 22, {self.data(), self.size()}, 1500) == HostKeyStatus::BadCertificate);
+    // A known key of the host is not an authority.
+    KnownHosts known;
+    known.add("alpha.example.com " + hostLine);
+    CHECK(known.checkCertificate("alpha.example.com", 22, {self.data(), self.size()}, 1500) == HostKeyStatus::BadCertificate);
+
+    // @revoked: the authority, or the key in the certificate.
+    KnownHosts revokedAuthority;
+    revokedAuthority.add("@cert-authority * " + authorityLine + "@revoked * " + authorityLine);
+    CHECK(status(revokedAuthority, "alpha.example.com", 22, options) == HostKeyStatus::Revoked);
+    KnownHosts revokedKey;
+    revokedKey.add("@cert-authority * " + authorityLine + "@revoked alpha.example.com " + hostLine);
+    CHECK(status(revokedKey, "alpha.example.com", 22, options) == HostKeyStatus::Revoked);
+    CHECK(status(revokedKey, "beta.example.com", 22, options) == HostKeyStatus::Known);
 }
 
 TEST(badLines)

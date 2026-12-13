@@ -8,6 +8,7 @@
 
 #include "fake_server.hpp"
 #include "mini_test.hpp"
+#include "sshx/host_key.hpp"
 
 using sshx::Event;
 using sshx_test::ByteVector;
@@ -415,13 +416,107 @@ TEST(configuredAlgorithms)
         Link link({}, config);
         link.pump();
         CHECK(link.client.ready());
-        CHECK_EQ(link.server.clientHostKeyNames, std::string("ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256"));
+        CHECK_EQ(link.server.clientHostKeyNames, std::string(sshx::kHostKeyAlgorithms));
         CHECK_EQ(std::string(link.client.cipherAlgorithm()), std::string("chacha20-poly1305@openssh.com"));
     }
     // The server signs with Ed25519 and calls it RSA: refused.
     ServerOptions options;
     options.hostKeyNames = "rsa-sha2-512";
     Link link(options);
+    link.pump();
+    CHECK_EQ(failure(link), std::string("bad host key signature"));
+}
+
+TEST(hybridKeyExchange)
+{
+    ServerOptions options;
+    options.kexNames = "curve25519-sha256,mlkem768x25519-sha256,kex-strict-s-v00@openssh.com";
+    {
+        Link link(options);
+        link.chunk = 700;
+        link.pump();
+        CHECK(link.client.ready());
+        CHECK(!link.server.failed);
+        // The offer of the client has the hybrid key exchange first, and the choice is of the client.
+        CHECK_EQ(link.server.clientKexNames.substr(0, 40), std::string("mlkem768x25519-sha256,curve25519-sha256,"));
+        CHECK_EQ(std::string(link.client.kexAlgorithm()), std::string("mlkem768x25519-sha256"));
+        const sshx::Bytes id = link.client.sessionId();
+        CHECK(ByteVector(id.data, id.data + id.size) == link.server.sessionId);
+        // The two sides have the same keys, also after a second key exchange.
+        for (int round = 0; round < 2; ++round) {
+            const ByteVector up = payloadOf(90, 300), down = payloadOf(94, 500);
+            CHECK(sendFromClient(link, up));
+            link.server.send(down);
+            link.pump();
+            CHECK(link.server.received.back() == up);
+            CHECK(link.events.back().data == down);
+            link.client.rekey();
+            link.pump();
+            CHECK_EQ(link.client.keyExchanges(), unsigned(round + 2));
+        }
+        CHECK(!link.server.failed);
+    }
+    {
+        ServerOptions bad = options;
+        bad.shortHybridReply = true;
+        Link link(bad);
+        link.pump();
+        CHECK_EQ(failure(link), std::string("bad KEX_ECDH_REPLY"));
+    }
+    {
+        ServerOptions bad = options;
+        bad.lowOrderPoint = true;
+        Link link(bad);
+        link.pump();
+        CHECK_EQ(failure(link), std::string("the shared secret is zero"));
+    }
+    {
+        ServerOptions bad = options;
+        bad.badSignature = true;
+        Link link(bad);
+        link.pump();
+        CHECK_EQ(failure(link), std::string("bad host key signature"));
+    }
+    // The owner can take the hybrid key exchange out of the offer.
+    sshx::TransportConfig config;
+    config.kexAlgorithms = "sntrup761x25519-sha512,curve25519-sha256";
+    Link link(options, config);
+    link.pump();
+    CHECK(link.client.ready());
+    CHECK_EQ(link.server.clientKexNames.substr(0, 29), std::string("curve25519-sha256,ext-info-c,"));
+    CHECK_EQ(std::string(link.client.kexAlgorithm()), std::string("curve25519-sha256"));
+}
+
+TEST(hostCertificate)
+{
+    const std::string name = "ssh-ed25519-cert-v01@openssh.com";
+    ServerOptions options;
+    options.certificate = true;
+    options.hostKeyNames = name;
+    {
+        // The transport offers no certificate algorithm when the owner gave none.
+        Link link(options);
+        link.pump();
+        CHECK_EQ(failure(link), std::string("no common host key algorithm"));
+    }
+    sshx::TransportConfig config;
+    config.hostKeyAlgorithms = "ssh-ed25519-cert-v01@openssh.com,ssh-ed25519";
+    {
+        Link link(options, config);
+        link.pump();
+        CHECK(link.client.ready());
+        CHECK_EQ(link.server.clientHostKeyNames, std::string(config.hostKeyAlgorithms));
+        CHECK(link.events[0].type == Type::HostKey);
+        CHECK(link.events[0].data == link.server.hostKeyBlob());  // the certificate
+        CHECK_EQ(link.events[0].text, name);
+        CHECK_EQ(std::string(link.client.hostKeyAlgorithm()), name);
+        link.client.rekey();
+        link.pump();
+        CHECK_EQ(link.client.keyExchanges(), 2u);
+    }
+    // The key in the certificate must sign the key exchange.
+    options.badSignature = true;
+    Link link(options, config);
     link.pump();
     CHECK_EQ(failure(link), std::string("bad host key signature"));
 }

@@ -11,7 +11,7 @@ WARNING: Do not release libsshx before a person with cryptography experience rev
 |---|---|
 | `sshx/wire.hpp` | Readers and writers of the SSH data types, with a bounds check for each field |
 | `sshx/transport.hpp` | The version line, packets, the key exchange, strict KEX, rekeying (RFC 4253) |
-| `sshx/host_key.hpp` | Verification of a host key signature |
+| `sshx/host_key.hpp` | Verification of a host key signature; the reader of an OpenSSH certificate |
 | `sshx/known_hosts.hpp` | The known_hosts file: plain and hashed names, patterns, ports, `@revoked`, `@cert-authority` |
 | `sshx/key_file.hpp` | The OpenSSH private key file with an Ed25519 key, plain or encrypted |
 | `sshx/agent.hpp` | The messages of the SSH agent protocol |
@@ -26,8 +26,9 @@ WARNING: Do not release libsshx before a person with cryptography experience rev
 
 | Kind | Algorithms |
 |---|---|
-| Key exchange | `curve25519-sha256`, `curve25519-sha256@libssh.org`, strict KEX, `ext-info-c` |
-| Host keys | `ssh-ed25519`, `ecdsa-sha2-nistp256`, `rsa-sha2-512`, `rsa-sha2-256` |
+| Key exchange | `mlkem768x25519-sha256`, `curve25519-sha256`, `curve25519-sha256@libssh.org`, strict KEX, `ext-info-c` |
+| Host keys | `ssh-ed25519`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521`, `rsa-sha2-512`, `rsa-sha2-256` |
+| Host certificates | `*-cert-v01@openssh.com` for each host key type. The transport offers them only when the owner gives them in `TransportConfig::hostKeyAlgorithms`; `KnownHosts::algorithms` gives them for a host with a `@cert-authority` line. `KnownHosts::checkCertificate` checks the certificate. |
 | Ciphers | `chacha20-poly1305@openssh.com`. `aes256-gcm@openssh.com` and `aes128-gcm@openssh.com` when the processor has AES instructions. |
 | User keys in files | `ssh-ed25519` |
 | User keys in the agent | Each key type of the agent. RSA signs with SHA-256 or SHA-512, not with SHA-1. |
@@ -46,7 +47,7 @@ WARNING: Do not release libsshx before a person with cryptography experience rev
 | Unit tests against a fake server | `ctest` |
 | Sanitizers | Configure with `-DSSHX_SANITIZE=address,undefined` |
 | Fuzzers | Configure with `-DCMAKE_CXX_COMPILER=clang++ -DSSHX_BUILD_FUZZ=ON`, then `fuzz_packet -max_total_time=3600 <corpus directory>`. The other targets: `fuzz_kex`, `fuzz_keyfile`, `fuzz_known_hosts`, `fuzz_sftp`, `fuzz_config`. |
-| Interoperability servers (Linux, sudo) | `tests/interop/servers.sh start <directory> [port]` starts OpenSSH, Dropbear, and OpenSSH with only an RSA and only an ECDSA host key |
+| Interoperability servers (Linux, sudo) | `tests/interop/servers.sh start <directory> [port]` starts OpenSSH, Dropbear, and OpenSSH servers with one host key each: RSA, ECDSA P-256, P-384, P-521, and Ed25519 with a certificate. With `SSHX_SSHD10=<sshd of OpenSSH 10>` it also starts that server; `SSHX_OPENSSH10=1 run_transport.sh ...` then checks `mlkem768x25519-sha256`. |
 | Transport | `tests/interop/run_transport.sh <sshx_probe> <host> <port> <directory>/client` |
 | Authentication | `tests/interop/run.sh <sshx_login> <host> <port> <directory>/client` |
 | Channels | `tests/interop/run_channels.sh <sshx_exec> <host> <port> <directory>/client` |

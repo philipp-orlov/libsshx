@@ -21,6 +21,7 @@
 #include <string_view>
 
 #include "crypt/aes.hpp"
+#include "crypt/mlkem.hpp"
 #include "crypt/chacha.hpp"
 #include "hash/digests.hpp"
 #include "sshx/wire.hpp"
@@ -90,6 +91,9 @@ struct TransportConfig
     /// The ciphers to offer, the preferred one first. Empty: chacha20-poly1305@openssh.com, then the AES-GCM
     /// ciphers when the processor has the AES instructions.
     std::string_view ciphers;
+    /// The key exchange algorithms to offer, the preferred one first. Empty: mlkem768x25519-sha256, then
+    /// curve25519-sha256.
+    std::string_view kexAlgorithms;
 };
 
 class Transport
@@ -151,7 +155,7 @@ private:
     {
         None,         ///< no key exchange runs
         SentInit,     ///< our KEXINIT is out; the KEXINIT of the server did not come yet
-        WaitReply,    ///< our KEX_ECDH_INIT is out
+        WaitReply,    ///< our KEX_ECDH_INIT (or KEX_HYBRID_INIT) is out
         WaitHostKey,  ///< the owner decides about the host key
         WaitNewKeys,  ///< our NEWKEYS is out
     };
@@ -208,16 +212,18 @@ private:
     Kex kex_ = Kex::None;
     unsigned keyExchanges_ = 0;
     std::string_view kexName_, hostKeyName_, cipherName_, cipherInName_;
-    char hostKeyNames_[128], cipherNames_[128];  ///< what the first KEXINIT offers
-    std::size_t hostKeyNamesSize_ = 0, cipherNamesSize_ = 0;
+    char hostKeyNames_[512], cipherNames_[128], kexNames_[128];  ///< what the first KEXINIT offers
+    std::size_t hostKeyNamesSize_ = 0, cipherNamesSize_ = 0, kexNamesSize_ = 0;
 
     // key exchange
     hash::Sha256 exchange_;
-    std::uint8_t kexInit_[512];
+    std::uint8_t kexInit_[1280];
     std::size_t kexInitSize_ = 0;
     std::uint8_t ephemeralPrivate_[32], ephemeralPublic_[32];
-    std::uint8_t exchangeHash_[32], sharedMpint_[37];
-    std::size_t sharedMpintSize_ = 0;
+    std::uint8_t mlkemSecret_[crypto::kMlkem768SecretBytes];  ///< mlkem768x25519-sha256: the key of this key exchange
+    /// K as it goes into the hashes: an mpint, or a string for mlkem768x25519-sha256.
+    std::uint8_t exchangeHash_[32], sharedSecret_[37];
+    std::size_t sharedSecretSize_ = 0;
     std::uint8_t sessionId_[32], hostKeyDigest_[32];
     std::uint8_t newSendKey_[64], newReceiveKey_[64], newSendIv_[12], newReceiveIv_[12];
 
