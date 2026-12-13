@@ -54,6 +54,12 @@ void Tunnel::flush()
         closed_ = channels_.close(channel_);  // the last bytes, an SSH_MSG_DISCONNECT as a rule, are out
 }
 
+void Tunnel::resume()
+{
+    drain();
+    flush();
+}
+
 void Tunnel::lost(std::string_view text)
 {
     if (lost_)

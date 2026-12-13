@@ -37,6 +37,9 @@ public:
     std::uint32_t channel() const noexcept { return channel_; }
     void receive(Bytes data);
     void flush();
+    /// Gives the events that wait to the handler, then calls flush(). Call it after a decision that is not inside the
+    /// handler: acceptHostKey after a question to the user, for example.
+    void resume();
     /// The channel ended: gives the handler a Failed event, if the inner connection did not end before.
     void lost(std::string_view text);
 
