@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The SSH transport (RFC 4253) of a client, or with TransportConfig::hostKey of a server: the version line, binary
-// packets, the key exchange, strict KEX, new keys and rekeying. The transport does no I/O. The caller gives it the bytes that came from the socket, asks for events,
-// and writes the output bytes to the socket. It has no threads and no locks. It allocates its two buffers when it
-// starts, and nothing after that.
+// packets, the key exchange, strict KEX, new keys and rekeying. The transport does no I/O. The caller gives it the bytes
+// that came from the socket, asks for events, and writes the output bytes to the socket. It has no threads and no locks.
+// It allocates its two buffers when it starts, and nothing after that.
 //
 //   sshx::Transport transport;
 //   for (;;) {
