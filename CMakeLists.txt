@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Philipp Orlov
 # SPDX-License-Identifier: Apache-2.0
 
-# libsshx: the SSH protocol of a client, with no I/O of its own. The cryptography is libcrypt of libcore.
+# libsshx: the SSH protocol of a client and of a server, with no I/O of its own. The cryptography is libcrypt of libcore.
 cmake_minimum_required(VERSION 3.16...3.28)
 project(libsshx VERSION 0.1.0 LANGUAGES CXX)
 
@@ -42,7 +42,10 @@ if(NOT TARGET core::crypt)
 endif()
 
 add_library(sshx STATIC src/agent.cpp src/auth.cpp src/channel.cpp src/config.cpp src/host_key.cpp src/key_file.cpp
-                        src/known_hosts.cpp src/sftp.cpp src/transport.cpp src/tunnel.cpp)
+                        src/known_hosts.cpp src/server_auth.cpp src/sftp.cpp src/transport.cpp src/tunnel.cpp)
+if(UNIX)
+    target_sources(sshx PRIVATE src/sftp_server.cpp)
+endif()
 add_library(sshx::sshx ALIAS sshx)
 target_include_directories(sshx PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_compile_features(sshx PUBLIC cxx_std_17)
@@ -63,7 +66,7 @@ endforeach()
 
 # Fuzz targets (fuzz/). Run one: fuzz_packet -max_total_time=3600 <corpus directory>
 if(SSHX_BUILD_FUZZ)
-    foreach(target packet kex keyfile known_hosts sftp config)
+    foreach(target packet kex keyfile known_hosts sftp config server)
         add_executable(fuzz_${target} fuzz/fuzz_${target}.cpp)
         target_link_libraries(fuzz_${target} PRIVATE sshx::sshx core::base)
         target_link_options(fuzz_${target} PRIVATE -fsanitize=fuzzer)
@@ -72,7 +75,7 @@ if(SSHX_BUILD_FUZZ)
 endif()
 
 if(SSHX_BUILD_TESTS)
-    foreach(name wire transport host_key known_hosts key_file auth channel sftp config)
+    foreach(name wire transport host_key known_hosts key_file auth channel sftp config server)
         add_executable(sshx_test_${name} tests/test_${name}.cpp)
         target_link_libraries(sshx_test_${name} PRIVATE sshx::sshx core::base)
         target_include_directories(sshx_test_${name} PRIVATE "${SSHX_LIBCORE_DIR}/libbase/tests")

@@ -1,6 +1,6 @@
 # libsshx
 
-libsshx is the SSH protocol of a client, in portable C++17. The core does no I/O: the owner moves the bytes between
+libsshx is the SSH protocol of a client and of a server, in portable C++17. The core does no I/O: the owner moves the bytes between
 the library and the socket. The cryptography is libcrypt of libcore. The library uses no third-party code.
 
 WARNING: Do not release libsshx before a person with cryptography experience reviews libcrypt and this library.
@@ -19,6 +19,8 @@ WARNING: Do not release libsshx before a person with cryptography experience rev
 | `sshx/channel.hpp` | Channels and flow control: session, terminal, shell, exec, subsystem, `direct-tcpip`, `tcpip-forward`, agent forwarding (RFC 4254) |
 | `sshx/tunnel.hpp` | A connection inside a `direct-tcpip` channel of another connection (ProxyJump) |
 | `sshx/sftp.hpp` | SFTP version 3 with the OpenSSH extensions `posix-rename`, `statvfs`, `fsync`, `limits`, `copy-data`, `home-directory`; a file copy with 64 requests in flight at most |
+| `sshx/server_auth.hpp` | The side of a server: the login of a client that the owner knows from somewhere else (the address of a VPN). The host key comes with `TransportConfig::hostKey`, the channels with `ChannelConfig::server`. |
+| `sshx/sftp_server.hpp` | An SFTP server on the files of the process, for a program at the end of a channel (POSIX) |
 | `sshx/config.hpp` | A subset of the ssh config file. Each keyword that the reader does not know gives a warning. |
 | `sshx/net_transport.hpp`, `sshx/net_agent.hpp`, `sshx/net_pipe.hpp` | The connectors on libnet of libcore (the library `sshx::net`) |
 

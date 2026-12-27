@@ -25,6 +25,9 @@ constexpr std::string_view kHybridKexName = "mlkem768x25519-sha256";
 constexpr std::string_view kKexNames = "mlkem768x25519-sha256,curve25519-sha256,curve25519-sha256@libssh.org";
 constexpr std::string_view kFirstKexExtra = ",ext-info-c,kex-strict-c-v00@openssh.com";
 constexpr std::string_view kStrictServer = "kex-strict-s-v00@openssh.com";
+constexpr std::string_view kFirstKexExtraServer = ",kex-strict-s-v00@openssh.com";
+constexpr std::string_view kStrictClient = "kex-strict-c-v00@openssh.com";
+constexpr std::string_view kEd25519Name = "ssh-ed25519";
 constexpr std::string_view kChaChaName = "chacha20-poly1305@openssh.com";
 constexpr std::string_view kGcmNames = "aes256-gcm@openssh.com,aes128-gcm@openssh.com";
 // The cipher authenticates, so no MAC is used. The list is not empty because some servers refuse an empty list.
@@ -89,8 +92,10 @@ std::size_t filterNames(char* out, std::size_t capacity, std::string_view wanted
 Transport::Transport(const TransportConfig& config)
     : config_(config), in_(new std::uint8_t[kInCapacity]), out_(new std::uint8_t[kOutCapacity])
 {
-    std::memcpy(out_.get(), kClientVersion.data(), kClientVersion.size());
-    outEnd_ = kClientVersion.size();
+    if (config_.version.size() > 253)
+        config_.version = {};
+    std::memcpy(out_.get(), version().data(), version().size());
+    outEnd_ = version().size();
     out_[outEnd_++] = '\r';
     out_[outEnd_++] = '\n';
     char ciphers[128];
@@ -109,8 +114,10 @@ Transport::Transport(const TransportConfig& config)
     all.raw(kHostCertificateAlgorithms.data(), kHostCertificateAlgorithms.size());
     all.byte(',');
     all.raw(kHostKeyAlgorithms.data(), kHostKeyAlgorithms.size());
-    hostKeyNamesSize_ = filterNames(hostKeyNames_, sizeof hostKeyNames_, config_.hostKeyAlgorithms, {supported, all.size()},
-                                    kHostKeyAlgorithms);
+    // A server has one host key.
+    hostKeyNamesSize_ = config_.hostKey ? filterNames(hostKeyNames_, sizeof hostKeyNames_, {}, {}, kEd25519Name)
+                                        : filterNames(hostKeyNames_, sizeof hostKeyNames_, config_.hostKeyAlgorithms,
+                                                      {supported, all.size()}, kHostKeyAlgorithms);
     sendKexInit();
     kex_ = Kex::SentInit;
 }
@@ -245,6 +252,10 @@ bool Transport::readVersion(Event& event) noexcept
         inBegin_ += consumed;
         bannerBytes_ += consumed;
         if (length < 4 || std::memcmp(line, "SSH-", 4) != 0) {
+            if (config_.hostKey) {  // only a server can send such lines
+                event = fail(Disconnect::ProtocolError, "no version line from the client");
+                return false;
+            }
             // A line before the version line (RFC 4253, section 4.2). The transport does not show it.
             if (bannerBytes_ >= kMaxBanner) {
                 event = fail(Disconnect::ProtocolError, "no version line from the server");
@@ -329,12 +340,16 @@ bool Transport::handlePacket(Bytes payload, Event& event) noexcept
         ended_ = true;
         return true;
     }
-    if (kex_ == Kex::WaitReply && ignoreNextKex_ && type >= 30 && type <= 49) {
-        ignoreNextKex_ = false;  // the wrong guess of the server (RFC 4253, section 7)
+    if ((kex_ == Kex::WaitReply || kex_ == Kex::WaitInit) && ignoreNextKex_ && type >= 30 && type <= 49) {
+        ignoreNextKex_ = false;  // the wrong guess of the peer (RFC 4253, section 7)
         return false;
     }
     switch (type) {
         case kMsgKexInit: return onKexInit(payload, event);
+        case kMsgKexEcdhInit:
+            if (config_.hostKey)
+                return onKexEcdhInit(payload, event);
+            break;
         case kMsgKexEcdhReply: return onKexReply(payload, event);
         case kMsgNewKeys: return onNewKeys(payload, event);
         case kMsgIgnore:
@@ -373,7 +388,7 @@ void Transport::sendKexInit() noexcept
     std::uint8_t cookie[16];
     random(cookie, sizeof cookie);
     // Only the first KEXINIT has the names that ask for the extensions and for strict KEX.
-    const std::string_view extra = ready_ ? std::string_view() : kFirstKexExtra;
+    const std::string_view extra = ready_ ? std::string_view() : config_.hostKey ? kFirstKexExtraServer : kFirstKexExtra;
     Writer writer(kexInit_, sizeof kexInit_);
     writer.byte(kMsgKexInit);
     writer.raw(cookie, sizeof cookie);
@@ -420,7 +435,7 @@ bool Transport::onKexInit(Bytes payload, Event& event) noexcept
         return true;
     }
     if (!ready_) {
-        strict_ = nameListHas(kex, kStrictServer);
+        strict_ = nameListHas(kex, config_.hostKey ? kStrictClient : kStrictServer);
         if (strict_ && anyPacketReceived_) {
             event = fail(Disconnect::ProtocolError, "strict KEX: KEXINIT was not the first packet");
             return true;
@@ -430,10 +445,17 @@ bool Transport::onKexInit(Bytes payload, Event& event) noexcept
 
     const std::string_view ourHostKeys = offeredHostKeys(), ourCiphers(cipherNames_, cipherNamesSize_);
     const std::string_view ourKex(kexNames_, kexNamesSize_);
-    kexName_ = chooseName(ourKex, kex);
-    hostKeyName_ = chooseName(ourHostKeys, hostKey);
-    cipherName_ = chooseName(ourCiphers, cipherOut);
-    cipherInName_ = chooseName(ourCiphers, cipherIn);
+    // The first name of the client that the server has.
+    const bool server = config_.hostKey != nullptr;
+    const auto choose = [server](std::string_view ours, std::string_view theirs) {
+        const std::string_view name = server ? chooseName(theirs, ours) : chooseName(ours, theirs);
+        const std::size_t at = ours.find(name);  // the names that stay are ours: the packet goes away
+        return name.empty() || !server ? name : ours.substr(at, name.size());
+    };
+    kexName_ = choose(ourKex, kex);
+    hostKeyName_ = choose(ourHostKeys, hostKey);
+    cipherName_ = choose(ourCiphers, cipherOut);
+    cipherInName_ = choose(ourCiphers, cipherIn);
     const char* missing = kexName_.empty()        ? "no common key exchange algorithm"
                           : hostKeyName_.empty()  ? "no common host key algorithm"
                           : cipherName_.empty()   ? "no common cipher, client to server"
@@ -450,13 +472,23 @@ bool Transport::onKexInit(Bytes payload, Event& event) noexcept
 
     // The exchange hash starts with the two version lines and the two KEXINIT payloads (RFC 5656, section 4).
     exchange_ = hash::Sha256();
-    hashString(exchange_, kClientVersion.data(), kClientVersion.size());
-    hashString(exchange_, serverVersion_, serverVersionSize_);
-    hashString(exchange_, kexInit_, kexInitSize_);
-    hashString(exchange_, payload.data, payload.size);
+    const Bytes ourVersion = bytesOf(version()), theirVersion{reinterpret_cast<const std::uint8_t*>(serverVersion_), serverVersionSize_};
+    const Bytes ourInit{kexInit_, kexInitSize_};
+    for (const Bytes part : {server ? theirVersion : ourVersion, server ? ourVersion : theirVersion, server ? payload : ourInit,
+                             server ? ourInit : payload})
+        hashString(exchange_, part.data, part.size);
 
     ignoreNextKex_ = guessFollows && (firstName(kex) != firstName(ourKex) || firstName(hostKey) != firstName(ourHostKeys));
+    if (server) {
+        kex_ = Kex::WaitInit;
+        return false;
+    }
+    return startKex(event);
+}
 
+/// The first message of the key exchange itself, from the client.
+bool Transport::startKex(Event& event) noexcept
+{
     random(ephemeralPrivate_, sizeof ephemeralPrivate_);
     crypto::x25519Public(ephemeralPublic_, ephemeralPrivate_);
     std::uint8_t message[1 + 4 + crypto::kMlkem768PublicBytes + 32];
@@ -484,6 +516,87 @@ bool Transport::onKexInit(Bytes payload, Event& event) noexcept
     return false;
 }
 
+/// K for the hashes. With an ML-KEM secret: SHA-256 of it and the X25519 secret, in the string form. Else the 32 bytes
+/// read as a big-endian number, in the mpint form (RFC 8731, section 3.1).
+void Transport::combineSecrets(const std::uint8_t* quantum, const std::uint8_t* shared) noexcept
+{
+    Writer k(sharedSecret_, sizeof sharedSecret_);
+    if (quantum) {
+        std::uint8_t both[32];
+        hash::Sha256 combine;
+        combine.update(quantum, crypto::kMlkemSharedBytes);
+        combine.update(shared, 32);
+        combine.finish(both);
+        k.string(both, sizeof both);
+        crypto::secureClear(both, sizeof both);
+        crypto::secureClear(&combine, sizeof combine);
+    } else {
+        k.mpint(shared, 32);
+    }
+    sharedSecretSize_ = k.size();
+}
+
+/// A server: the values of the client. The answer has the host key, the values of the server and the signature.
+bool Transport::onKexEcdhInit(Bytes payload, Event& event) noexcept
+{
+    if (kex_ != Kex::WaitInit) {
+        event = fail(Disconnect::ProtocolError, "KEX_ECDH_INIT with no key exchange");
+        return true;
+    }
+    const bool hybrid = kexName_ == kHybridKexName;
+    Reader reader(payload.data + 1, payload.size - 1);
+    const Bytes init = reader.string();
+    if (!reader.done() || init.size != (hybrid ? crypto::kMlkem768PublicBytes + 32 : 32)) {
+        event = fail(Disconnect::ProtocolError, "bad KEX_ECDH_INIT");
+        return true;
+    }
+    std::uint8_t shared[32], answer[crypto::kMlkem768CipherBytes + 32];
+    const std::size_t before = hybrid ? crypto::kMlkem768CipherBytes : 0;
+    random(ephemeralPrivate_, sizeof ephemeralPrivate_);
+    crypto::x25519Public(answer + before, ephemeralPrivate_);
+    bool sharedOk = crypto::x25519(shared, ephemeralPrivate_, init.data + init.size - 32);
+    crypto::secureClear(ephemeralPrivate_, sizeof ephemeralPrivate_);
+    if (hybrid) {
+        std::uint8_t message[32], quantum[crypto::kMlkemSharedBytes];
+        random(message, sizeof message);
+        sharedOk = crypto::mlkem768EncapsulateWith(answer, quantum, init.data, message) && sharedOk;
+        combineSecrets(quantum, shared);
+        crypto::secureClear(message, sizeof message);
+        crypto::secureClear(quantum, sizeof quantum);
+    } else {
+        combineSecrets(nullptr, shared);
+    }
+    crypto::secureClear(shared, sizeof shared);
+    if (!sharedOk) {
+        event = fail(Disconnect::KeyExchangeFailed, "the public value of the client is not good");
+        return true;
+    }
+    std::uint8_t blobBytes[64];
+    Writer blob(blobBytes, sizeof blobBytes);
+    blob.string(kEd25519Name);
+    blob.string(config_.hostKey->publicKey(), 32);
+    hashString(exchange_, blob.data(), blob.size());
+    hashString(exchange_, init.data, init.size);
+    hashString(exchange_, answer, before + 32);
+    exchange_.update(sharedSecret_, sharedSecretSize_);
+    exchange_.finish(exchangeHash_);
+
+    std::uint8_t signature[64], signed_[96], message[sizeof answer + 256];
+    config_.hostKey->sign(signature, exchangeHash_, sizeof exchangeHash_);
+    Writer signatureBlob(signed_, sizeof signed_);
+    signatureBlob.string(kEd25519Name);
+    signatureBlob.string(signature, sizeof signature);
+    Writer writer(message, sizeof message);
+    writer.byte(kMsgKexEcdhReply);
+    writer.string(blob.bytes());
+    writer.string(answer, before + 32);
+    writer.string(signatureBlob.bytes());
+    if (!writePacket(writer.bytes(), {}))
+        outputOverflow_ = true;
+    finishKex();
+    return false;
+}
+
 bool Transport::onKexReply(Bytes payload, Event& event) noexcept
 {
     if (kex_ != Kex::WaitReply) {
@@ -502,17 +615,11 @@ bool Transport::onKexReply(Bytes payload, Event& event) noexcept
     std::uint8_t shared[32];
     bool sharedOk = crypto::x25519(shared, ephemeralPrivate_, reply.data + reply.size - 32);
     crypto::secureClear(ephemeralPrivate_, sizeof ephemeralPrivate_);
-    Writer k(sharedSecret_, sizeof sharedSecret_);
     hashString(exchange_, hostKey.data, hostKey.size);
     if (hybrid) {
-        // K is SHA-256 of the ML-KEM secret and the X25519 secret, in the string form.
-        std::uint8_t quantum[crypto::kMlkemSharedBytes], both[32];
+        std::uint8_t quantum[crypto::kMlkemSharedBytes];
         sharedOk = crypto::mlkem768Decapsulate(quantum, mlkemSecret_, reply.data) && sharedOk;
-        hash::Sha256 combine;
-        combine.update(quantum, sizeof quantum);
-        combine.update(shared, sizeof shared);
-        combine.finish(both);
-        k.string(both, sizeof both);
+        combineSecrets(quantum, shared);
         // C_INIT again for the hash: the secret key has a copy of the public key.
         std::uint8_t length[4];
         storeBe32(length, std::uint32_t(crypto::kMlkem768PublicBytes + sizeof ephemeralPublic_));
@@ -520,15 +627,11 @@ bool Transport::onKexReply(Bytes payload, Event& event) noexcept
         exchange_.update(mlkemSecret_ + crypto::kMlkem768SecretBytes - 64 - crypto::kMlkem768PublicBytes, crypto::kMlkem768PublicBytes);
         exchange_.update(ephemeralPublic_, sizeof ephemeralPublic_);
         crypto::secureClear(quantum, sizeof quantum);
-        crypto::secureClear(both, sizeof both);
-        crypto::secureClear(&combine, sizeof combine);
         crypto::secureClear(mlkemSecret_, sizeof mlkemSecret_);
     } else {
-        // K is the 32 bytes read as a big-endian number, in the mpint form (RFC 8731, section 3.1).
-        k.mpint(shared, sizeof shared);
+        combineSecrets(nullptr, shared);
         hashString(exchange_, ephemeralPublic_, sizeof ephemeralPublic_);
     }
-    sharedSecretSize_ = k.size();
     crypto::secureClear(shared, sizeof shared);
     if (!sharedOk) {
         event = fail(Disconnect::KeyExchangeFailed, "the shared secret is zero");
@@ -599,19 +702,21 @@ void Transport::finishKex() noexcept
 {
     if (!ready_)
         std::memcpy(sessionId_, exchangeHash_, sizeof sessionId_);
-    deriveKey(newSendKey_, 'C');
-    deriveKey(newReceiveKey_, 'D');
+    // A, C: from the client to the server. B, D: the other direction.
+    const bool server = config_.hostKey != nullptr;
+    deriveKey(newSendKey_, server ? 'D' : 'C');
+    deriveKey(newReceiveKey_, server ? 'C' : 'D');
     std::uint8_t iv[64];
-    deriveKey(iv, 'A');
+    deriveKey(iv, server ? 'B' : 'A');
     std::memcpy(newSendIv_, iv, sizeof newSendIv_);
-    deriveKey(iv, 'B');
+    deriveKey(iv, server ? 'A' : 'B');
     std::memcpy(newReceiveIv_, iv, sizeof newReceiveIv_);
     crypto::secureClear(iv, sizeof iv);
     const std::uint8_t message = kMsgNewKeys;
     if (!writePacket({&message, 1}, {}))
         outputOverflow_ = true;
     // Each packet after our NEWKEYS has the new key. With strict KEX the sequence number starts again.
-    sendCipher_.set(cipherName_, newSendKey_, newSendIv_);
+    sendCipher_.set(server ? cipherInName_ : cipherName_, newSendKey_, newSendIv_);
     crypto::secureClear(newSendKey_, sizeof newSendKey_);
     if (strict_)
         sendSequence_ = 0;
@@ -625,7 +730,7 @@ bool Transport::onNewKeys(Bytes payload, Event& event) noexcept
         event = fail(Disconnect::ProtocolError, "NEWKEYS at the wrong time");
         return true;
     }
-    receiveCipher_.set(cipherInName_, newReceiveKey_, newReceiveIv_);
+    receiveCipher_.set(config_.hostKey ? cipherName_ : cipherInName_, newReceiveKey_, newReceiveIv_);
     crypto::secureClear(newReceiveKey_, sizeof newReceiveKey_);
     crypto::secureClear(exchangeHash_, sizeof exchangeHash_);
     crypto::secureClear(sharedSecret_, sizeof sharedSecret_);

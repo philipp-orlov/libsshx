@@ -11,6 +11,9 @@
 //   for each Event::Type::Packet with Channels::handles(event.data):   handle the ChannelEvent
 //   for each Event::Type::Writable of the transport:   channels.flush(), then write again what did not go out
 //
+// The side of a server is here too, with ChannelConfig::server: the client opens the channels (Incoming), and each of
+// its requests is an Asked event, which the owner answers with answerRequest() or answerGlobal().
+//
 // Flow control. The server sends no more than the window of a channel. The owner calls consumed() when it has
 // used received bytes; only then the window opens again. An owner that is slow so holds the server back, and the
 // client keeps no more than one window of data. In the other direction write() takes only what the window of the
@@ -56,6 +59,12 @@ enum class ChannelRequest : std::uint8_t
     Agent,          ///< requestAgent(); also the kind of an Incoming channel to the agent
     Forward,        ///< requestForward(): `code` is the port. Also the kind of an Incoming channel of that port.
     CancelForward,  ///< cancelForward()
+    // ---- a server only
+    Session,       ///< an Incoming channel for a program
+    Direct,        ///< an Incoming channel to `text` and `code`: a host and a port to connect to
+    WindowChange,  ///< Asked, wants no answer: `pty` has the new size
+    Signal,        ///< Asked, wants no answer: `text` is the signal, "TERM" for example
+    Other,         ///< Asked: a request that the library does not know, with its name in `text`
 };
 
 struct ChannelEvent
@@ -76,6 +85,9 @@ struct ChannelEvent
         Writable,       ///< the server opened its window: write() takes bytes again
         Incoming,       ///< the server opened a channel: `request` is Forward (`text` and `code`: the address and the
                         ///< port that the server listens on) or Agent. Call accept() or refuse().
+        Asked,          ///< a server: the client asks for `request` on `channel`, or (Forward, CancelForward, Keepalive and
+                        ///< Other with `global`) with no channel. Pty: `text` is TERM, and `pty`. Env: `text` is the
+                        ///< name, `data` the value. Exec, Subsystem: `data` and `text`. Forward: `text` and `code`.
         Failed,         ///< a bad packet: `text`. The transport is disconnected.
     };
     Type type = Type::None;
@@ -84,6 +96,13 @@ struct ChannelEvent
     Bytes data;             ///< valid until the next call of the transport
     std::string_view text;  ///< valid until the next call of the transport
     std::uint32_t code = 0;
+    bool global = false;      ///< Asked: not on a channel. Answer with answerGlobal().
+    bool wantsAnswer = false;  ///< Asked: answer with answerRequest() or answerGlobal() before the next call of handle()
+    struct PtySize
+    {
+        std::uint32_t columns = 0, rows = 0, widthPixels = 0, heightPixels = 0;
+    };
+    PtySize pty;  ///< Pty and WindowChange. `data` then has the terminal modes (RFC 4254, section 8).
 };
 
 struct ChannelConfig
@@ -92,6 +111,8 @@ struct ChannelConfig
     std::uint32_t window = 2 * 1024 * 1024;
     /// How many channels can be open at one time: 1 to 64.
     std::uint32_t maxChannels = 16;
+    /// The side of a server.
+    bool server = false;
 };
 
 class Channels
@@ -134,6 +155,22 @@ public:
     bool accept(std::uint32_t channel) noexcept;
     /// Refuses an Incoming channel. Its number is free again.
     bool refuse(std::uint32_t channel) noexcept;
+
+    // ---- the side of a server
+    /// The answer to an Asked event of a channel. It goes out in its sequence, now or when the transport can send.
+    void answerRequest(std::uint32_t channel, bool ok) noexcept;
+    /// The answer to an Asked event with `global`. `port`: for a Forward with the port 0, the port that listens.
+    void answerGlobal(bool ok, std::uint32_t port = 0) noexcept;
+    /// Error output of the program. As write().
+    std::size_t writeError(std::uint32_t channel, const void* data, std::size_t size) noexcept;
+    /// How the program ended. Then call close(). False when the transport cannot send now.
+    bool exitStatus(std::uint32_t channel, std::uint32_t code) noexcept;
+    bool exitSignal(std::uint32_t channel, std::string_view name, bool coreDumped) noexcept;
+    /// Opens a channel for a connection to a port of a Forward request. The number, or -1.
+    int openForwarded(std::string_view address, std::uint16_t port, std::string_view originHost, std::uint16_t originPort) noexcept;
+    /// Opens a channel to the agent of the client, after an Agent request.
+    int openAgent() noexcept;
+
     // ---- requests on a session channel. For the first five a RequestOk or RequestFailed event follows.
     /// `term`: the value of TERM. The size is in characters, and in pixels (0: not known).
     bool requestPty(std::uint32_t channel, std::string_view term, std::uint32_t columns, std::uint32_t rows,
@@ -174,6 +211,9 @@ private:
     int open(std::string_view type, Bytes fields) noexcept;
     bool request(std::uint32_t channel, std::string_view type, bool wantReply, ChannelRequest kind, Bytes fields) noexcept;
     bool sendSmall(std::uint8_t type, std::uint32_t first, std::uint32_t second, int fields) noexcept;
+    ChannelEvent handleGlobal(Reader& reader) noexcept;
+    ChannelEvent handleRequest(std::uint32_t id, std::string_view name, bool wantReply, Reader& reader) noexcept;
+    std::size_t send(std::uint32_t channel, const void* data, std::size_t size, bool error) noexcept;
     ChannelEvent bad(std::string_view text) noexcept;
     void release(Channel& channel) noexcept;
 

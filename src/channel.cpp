@@ -31,7 +31,8 @@ struct Channels::Channel
     Stage stage = Stage::Free;
     bool sentEof = false, sentClose = false, gotEof = false;
     bool owesClose = false;        ///< the server closed; our CHANNEL_CLOSE could not go out yet
-    std::uint8_t owedFailures = 0;  ///< CHANNEL_FAILURE answers that could not go out yet
+    std::uint8_t owedAnswers = 0;   ///< how many CHANNEL_SUCCESS and CHANNEL_FAILURE could not go out yet
+    std::uint32_t owedOk = 0;       ///< a bit for each of them, the oldest is bit 0: 1 for a success
     std::uint32_t remoteId = 0, remoteWindow = 0, remoteMaxPacket = 0;
     std::uint32_t localWindow = 0;  ///< how many bytes the server can still send
     std::uint32_t toAdjust = 0;     ///< consumed bytes that the server does not know of yet
@@ -47,7 +48,13 @@ struct Channels::State
     std::uint32_t refusedOpens[kMaxPendingRefusals];  ///< the channel numbers of the server for CHANNEL_OPEN_FAILURE
     std::uint8_t refusedReasons[kMaxPendingRefusals];
     unsigned refusedOpenCount = 0;
-    unsigned owedRequestFailures = 0;  ///< REQUEST_FAILURE answers to global requests
+    struct GlobalAnswer
+    {
+        bool ok = false;
+        std::uint32_t port = 0;  ///< goes with the answer when it is not 0
+    };
+    GlobalAnswer owedGlobal[kMaxPendingRefusals];  ///< answers to global requests, oldest first
+    unsigned owedGlobalCount = 0;
     ChannelRequest globalPending[kMaxPendingRequests];  ///< our global requests that wait for their answer, oldest first
     unsigned globalCount = 0;
     // The ports that the server listens on for the client, in the sequence of the requests.
@@ -126,19 +133,22 @@ void Channels::flush() noexcept
         std::memmove(state.refusedOpens, state.refusedOpens + 1, state.refusedOpenCount * sizeof state.refusedOpens[0]);
         std::memmove(state.refusedReasons, state.refusedReasons + 1, state.refusedOpenCount);
     }
-    while (state.owedRequestFailures) {
-        if (!sendSmall(kMsgRequestFailure, 0, 0, 0))
+    while (state.owedGlobalCount) {
+        const State::GlobalAnswer& answer = state.owedGlobal[0];
+        if (!sendSmall(answer.ok ? kMsgRequestSuccess : kMsgRequestFailure, answer.port, 0, answer.port ? 1 : 0))
             return;
-        --state.owedRequestFailures;
+        --state.owedGlobalCount;
+        std::memmove(state.owedGlobal, state.owedGlobal + 1, state.owedGlobalCount * sizeof state.owedGlobal[0]);
     }
     for (std::uint32_t id = 0; id < config_.maxChannels; ++id) {
         Channel& channel = state.channels[id];
         if (channel.stage != Channel::Stage::Open)
             continue;
-        while (channel.owedFailures) {
-            if (!sendSmall(kMsgChannelFailure, channel.remoteId, 0, 1))
+        while (channel.owedAnswers) {
+            if (!sendSmall(channel.owedOk & 1 ? kMsgChannelSuccess : kMsgChannelFailure, channel.remoteId, 0, 1))
                 return;
-            --channel.owedFailures;
+            --channel.owedAnswers;
+            channel.owedOk >>= 1;
         }
         if (channel.owesClose) {
             if (!channel.sentClose && !sendSmall(kMsgChannelClose, channel.remoteId, 0, 1))
@@ -167,17 +177,7 @@ ChannelEvent Channels::handle(Bytes payload) noexcept
 
     // ---- messages with no channel
     if (type == kMsgGlobalRequest) {
-        reader.string();  // the name: the client has no global request of a server that it accepts
-        const bool wantReply = reader.boolean();
-        if (!reader.ok())
-            return bad("bad GLOBAL_REQUEST");
-        if (wantReply) {
-            if (state.owedRequestFailures >= kMaxPendingRefusals)
-                return bad("too many global requests");
-            ++state.owedRequestFailures;
-            flush();
-        }
-        return event;
+        return handleGlobal(reader);
     }
     if (type == kMsgRequestSuccess || type == kMsgRequestFailure) {
         if (state.globalCount == 0)
@@ -232,6 +232,18 @@ ChannelEvent Channels::handle(Bytes payload) noexcept
         } else if (kind.equals("auth-agent@openssh.com")) {
             event.request = ChannelRequest::Agent;
             permitted = state.agentForward;
+        } else if (config_.server && kind.equals("session")) {
+            event.request = ChannelRequest::Session;
+            permitted = true;
+        } else if (config_.server && kind.equals("direct-tcpip")) {
+            event.text = reader.string().text();
+            event.code = reader.u32();
+            reader.string();  // where the connection came from
+            reader.u32();
+            if (!reader.done())
+                return bad("bad CHANNEL_OPEN");
+            event.request = ChannelRequest::Direct;
+            permitted = true;
         }
         std::uint8_t reason = 1;  // SSH_OPEN_ADMINISTRATIVELY_PROHIBITED
         if (permitted && maxPacket != 0) {
@@ -344,6 +356,8 @@ ChannelEvent Channels::handle(Bytes payload) noexcept
             const bool wantReply = reader.boolean();
             if (!reader.ok())
                 return bad("bad CHANNEL_REQUEST");
+            if (config_.server)
+                return handleRequest(id, name.text(), wantReply, reader);
             if (name.equals("exit-status")) {
                 event.code = reader.u32();
                 if (!reader.done())
@@ -360,10 +374,9 @@ ChannelEvent Channels::handle(Bytes payload) noexcept
             }
             if (wantReply) {
                 // The client accepts no request of the server that wants an answer.
-                if (channel.owedFailures >= kMaxPendingRefusals)
+                if (channel.owedAnswers >= kMaxPendingRefusals)
                     return bad("too many channel requests");
-                ++channel.owedFailures;
-                flush();
+                answerRequest(id, false);
             }
             return event;
         }
@@ -380,6 +393,136 @@ ChannelEvent Channels::handle(Bytes payload) noexcept
         }
     }
 }
+
+/// A request with no channel. A client has none of a server that it accepts.
+ChannelEvent Channels::handleGlobal(Reader& reader) noexcept
+{
+    ChannelEvent event;
+    const Bytes name = reader.string();
+    const bool wantReply = reader.boolean();
+    if (!reader.ok())
+        return bad("bad GLOBAL_REQUEST");
+    if (wantReply && state_->owedGlobalCount >= kMaxPendingRefusals)
+        return bad("too many global requests");
+    if (config_.server) {
+        const bool cancel = name.equals("cancel-tcpip-forward");
+        event.type = ChannelEvent::Type::Asked;
+        event.global = true;
+        event.wantsAnswer = wantReply;
+        event.request = ChannelRequest::Other;
+        event.text = name.text();
+        if (cancel || name.equals("tcpip-forward")) {
+            event.request = cancel ? ChannelRequest::CancelForward : ChannelRequest::Forward;
+            event.text = reader.string().text();
+            event.code = reader.u32();
+            if (!reader.done() || event.code > 65535)
+                return bad("bad tcpip-forward");
+        } else if (name.equals("keepalive@openssh.com")) {
+            event.request = ChannelRequest::Keepalive;
+        }
+        return event;
+    }
+    if (wantReply)
+        answerGlobal(false);
+    return event;
+}
+
+/// A request of the client on its channel.
+ChannelEvent Channels::handleRequest(std::uint32_t id, std::string_view name, bool wantReply, Reader& reader) noexcept
+{
+    ChannelEvent event;
+    event.channel = id;
+    if (wantReply && state_->channels[id].owedAnswers >= kMaxPendingRefusals)
+        return bad("too many channel requests");
+    event.type = ChannelEvent::Type::Asked;
+    event.wantsAnswer = wantReply;
+    const auto size = [&] {
+        event.pty.columns = reader.u32();
+        event.pty.rows = reader.u32();
+        event.pty.widthPixels = reader.u32();
+        event.pty.heightPixels = reader.u32();
+    };
+    if (name == "pty-req") {
+        event.request = ChannelRequest::Pty;
+        event.text = reader.string().text();
+        size();
+        event.data = reader.string();
+    } else if (name == "window-change") {
+        event.request = ChannelRequest::WindowChange;
+        size();
+    } else if (name == "env") {
+        event.request = ChannelRequest::Env;
+        event.text = reader.string().text();
+        event.data = reader.string();
+    } else if (name == "shell") {
+        event.request = ChannelRequest::Shell;
+    } else if (name == "exec" || name == "subsystem") {
+        event.request = name == "exec" ? ChannelRequest::Exec : ChannelRequest::Subsystem;
+        event.data = reader.string();
+        event.text = event.data.text();
+    } else if (name == "signal") {
+        event.request = ChannelRequest::Signal;
+        event.text = reader.string().text();
+    } else if (name == "auth-agent-req@openssh.com") {
+        event.request = ChannelRequest::Agent;
+    } else {
+        event.request = ChannelRequest::Other;
+        event.text = name;
+        return event;
+    }
+    if (!reader.done())
+        return bad("bad CHANNEL_REQUEST");
+    return event;
+}
+
+void Channels::answerRequest(std::uint32_t id, bool ok) noexcept
+{
+    Channel* channel = find(id, true);
+    if (!channel || channel->owedAnswers >= kMaxPendingRefusals)
+        return;
+    channel->owedOk |= std::uint32_t(ok) << channel->owedAnswers++;
+    flush();
+}
+
+void Channels::answerGlobal(bool ok, std::uint32_t port) noexcept
+{
+    State& state = *state_;
+    if (state.owedGlobalCount >= kMaxPendingRefusals)
+        return;
+    state.owedGlobal[state.owedGlobalCount++] = {ok, ok ? port : 0};
+    flush();
+}
+
+bool Channels::exitStatus(std::uint32_t channel, std::uint32_t code) noexcept
+{
+    std::uint8_t fields[4];
+    Writer writer(fields, sizeof fields);
+    writer.u32(code);
+    return request(channel, "exit-status", false, ChannelRequest::Other, writer.bytes());
+}
+
+bool Channels::exitSignal(std::uint32_t channel, std::string_view name, bool coreDumped) noexcept
+{
+    std::uint8_t fields[64];
+    Writer writer(fields, sizeof fields);
+    writer.string(name);
+    writer.boolean(coreDumped);
+    writer.string("");  // the message
+    writer.string("");  // the language tag
+    return writer.ok() && request(channel, "exit-signal", false, ChannelRequest::Other, writer.bytes());
+}
+
+int Channels::openForwarded(std::string_view address, std::uint16_t port, std::string_view originHost, std::uint16_t originPort) noexcept
+{
+    Writer writer(state_->scratch, kScratch);
+    writer.string(address);
+    writer.u32(port);
+    writer.string(originHost);
+    writer.u32(originPort);
+    return writer.ok() ? open("forwarded-tcpip", writer.bytes()) : -1;
+}
+
+int Channels::openAgent() noexcept { return open("auth-agent@openssh.com", {}); }
 
 int Channels::open(std::string_view type, Bytes fields) noexcept
 {
@@ -594,7 +737,11 @@ std::size_t Channels::writable(std::uint32_t id) const noexcept
     return channel && !channel->sentEof && !channel->sentClose ? channel->remoteWindow : 0;
 }
 
-std::size_t Channels::write(std::uint32_t id, const void* data, std::size_t size) noexcept
+std::size_t Channels::write(std::uint32_t id, const void* data, std::size_t size) noexcept { return send(id, data, size, false); }
+
+std::size_t Channels::writeError(std::uint32_t id, const void* data, std::size_t size) noexcept { return send(id, data, size, true); }
+
+std::size_t Channels::send(std::uint32_t id, const void* data, std::size_t size, bool error) noexcept
 {
     Channel* channel = find(id, true);
     if (!channel || channel->sentEof || channel->sentClose)
@@ -609,10 +756,12 @@ std::size_t Channels::write(std::uint32_t id, const void* data, std::size_t size
             count = channel->remoteMaxPacket;
         if (count > kMaxDataPacket)
             count = kMaxDataPacket;
-        std::uint8_t head[9];
+        std::uint8_t head[13];
         Writer writer(head, sizeof head);
-        writer.byte(kMsgChannelData);
+        writer.byte(error ? kMsgChannelExtendedData : kMsgChannelData);
         writer.u32(channel->remoteId);
+        if (error)
+            writer.u32(1);  // SSH_EXTENDED_DATA_STDERR
         writer.u32(std::uint32_t(count));
         if (!transport_.send(writer.bytes(), {bytes + done, count}))
             break;

@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
-// The SSH transport of a client (RFC 4253): the version line, binary packets, the key exchange, strict KEX, new keys
-// and rekeying. The transport does no I/O. The caller gives it the bytes that came from the socket, asks for events,
+// The SSH transport (RFC 4253) of a client, or with TransportConfig::hostKey of a server: the version line, binary
+// packets, the key exchange, strict KEX, new keys and rekeying. The transport does no I/O. The caller gives it the bytes that came from the socket, asks for events,
 // and writes the output bytes to the socket. It has no threads and no locks. It allocates its two buffers when it
 // starts, and nothing after that.
 //
@@ -21,6 +21,7 @@
 #include <string_view>
 
 #include "crypt/aes.hpp"
+#include "crypt/ed25519.hpp"
 #include "crypt/mlkem.hpp"
 #include "crypt/chacha.hpp"
 #include "hash/digests.hpp"
@@ -94,6 +95,12 @@ struct TransportConfig
     /// The key exchange algorithms to offer, the preferred one first. Empty: mlkem768x25519-sha256, then
     /// curve25519-sha256.
     std::string_view kexAlgorithms;
+    /// Set: the transport is that of a server with this host key, which must live longer than the transport. It gives no
+    /// HostKey event. The accessors with "server" in their name then tell about the client. Null: a client.
+    const crypto::Ed25519Key* hostKey = nullptr;
+    /// The version line, with no line end: "SSH-2.0-...", 253 bytes or less. Empty: Transport::kClientVersion. The text
+    /// must live longer than the transport.
+    std::string_view version;
 };
 
 class Transport
@@ -141,6 +148,7 @@ public:
     /// The cipher from the client to the server. The other direction has the same cipher with each known server.
     std::string_view cipherAlgorithm() const noexcept { return cipherName_; }
     bool strictKex() const noexcept { return strict_; }
+    bool isServer() const noexcept { return config_.hostKey != nullptr; }
     /// The "server-sig-algs" extension of the server (RFC 8308). Empty when the server sent none.
     std::string_view serverSigAlgs() const noexcept { return {serverSigAlgs_, serverSigAlgsSize_}; }
     /// The sequence number of the packet that the last Packet event gave, for SSH_MSG_UNIMPLEMENTED.
@@ -156,6 +164,7 @@ private:
         None,         ///< no key exchange runs
         SentInit,     ///< our KEXINIT is out; the KEXINIT of the server did not come yet
         WaitReply,    ///< our KEX_ECDH_INIT (or KEX_HYBRID_INIT) is out
+        WaitInit,     ///< a server: the KEXINIT of the client came, its KEX_ECDH_INIT did not
         WaitHostKey,  ///< the owner decides about the host key
         WaitNewKeys,  ///< our NEWKEYS is out
     };
@@ -183,13 +192,17 @@ private:
     Read readPacket(Bytes& payload, Event& event) noexcept;
     bool handlePacket(Bytes payload, Event& event) noexcept;
     bool onKexInit(Bytes payload, Event& event) noexcept;
+    bool startKex(Event& event) noexcept;
     bool onKexReply(Bytes payload, Event& event) noexcept;
+    bool onKexEcdhInit(Bytes payload, Event& event) noexcept;
+    void combineSecrets(const std::uint8_t* quantum, const std::uint8_t* shared) noexcept;
     bool onNewKeys(Bytes payload, Event& event) noexcept;
     bool onExtInfo(Bytes payload, Event& event) noexcept;
     void sendKexInit() noexcept;
     void finishKex() noexcept;
     void deriveKey(std::uint8_t* out, char letter) noexcept;
     std::string_view offeredHostKeys() const noexcept;
+    std::string_view version() const noexcept { return config_.version.empty() ? kClientVersion : config_.version; }
     bool writePacket(Bytes head, Bytes body) noexcept;
     void writeDisconnect(Disconnect reason, std::string_view text) noexcept;
     void random(void* out, std::size_t size) noexcept;
