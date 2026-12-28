@@ -144,7 +144,7 @@ void Channels::flush() noexcept
         Channel& channel = state.channels[id];
         if (channel.stage != Channel::Stage::Open)
             continue;
-        while (channel.owedAnswers) {
+        while (channel.owedAnswers && !channel.sentClose) {
             if (!sendSmall(channel.owedOk & 1 ? kMsgChannelSuccess : kMsgChannelFailure, channel.remoteId, 0, 1))
                 return;
             --channel.owedAnswers;
@@ -432,6 +432,8 @@ ChannelEvent Channels::handleRequest(std::uint32_t id, std::string_view name, bo
 {
     ChannelEvent event;
     event.channel = id;
+    if (state_->channels[id].sentClose)
+        return event;  // it crossed our CHANNEL_CLOSE: nothing may follow that, not even an answer
     if (wantReply && state_->channels[id].owedAnswers >= kMaxPendingRefusals)
         return bad("too many channel requests");
     event.type = ChannelEvent::Type::Asked;
@@ -478,7 +480,7 @@ ChannelEvent Channels::handleRequest(std::uint32_t id, std::string_view name, bo
 void Channels::answerRequest(std::uint32_t id, bool ok) noexcept
 {
     Channel* channel = find(id, true);
-    if (!channel || channel->owedAnswers >= kMaxPendingRefusals)
+    if (!channel || channel->sentClose || channel->owedAnswers >= kMaxPendingRefusals)
         return;
     channel->owedOk |= std::uint32_t(ok) << channel->owedAnswers++;
     flush();
@@ -797,6 +799,8 @@ bool Channels::close(std::uint32_t id) noexcept
     if (!channel || channel->sentClose || channel->owesClose || !sendSmall(kMsgChannelClose, channel->remoteId, 0, 1))
         return false;
     channel->sentClose = true;
+    channel->owedAnswers = 0;
+    channel->owedOk = 0;
     return true;
 }
 

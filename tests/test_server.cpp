@@ -318,6 +318,27 @@ TEST(answersWaitForTheKeyExchange)
     CHECK_EQ(p.failed, std::string());
 }
 
+TEST(aRequestThatCrossesTheClose)
+{
+    Pair p;
+    p.login();
+    const std::uint32_t id = std::uint32_t(p.mine.openSession()), other = std::uint32_t(p.mine.openSession());
+    p.pump();
+    p.atServer.clear();
+    CHECK(p.theirs.exitStatus(0, 0) && p.theirs.eof(0) && p.theirs.close(0));
+    CHECK(p.mine.requestSubsystem(id, "sftp"));
+    p.pump();
+    CHECK_EQ(p.failed, std::string());  // an answer after the close ended the connection
+    for (const Seen& s : p.atServer)
+        CHECK(s.event.type != Type::Asked);
+    CHECK_EQ(p.mine.write(other, "x", 1), 1u);
+    p.pump();
+    CHECK(p.atServer.back().event.type == Type::Data && p.atServer.back().text.empty() && p.atServer.back().data == "x");
+    CHECK(p.mine.openSession() >= 0);  // the number is free again
+    p.pump();
+    CHECK_EQ(p.failed, std::string());
+}
+
 TEST(forwarding)
 {
     Pair p;
